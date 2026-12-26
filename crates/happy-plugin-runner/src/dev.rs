@@ -1,16 +1,18 @@
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use happy_plugin::protocol::{FetchRequest, FetchResponse, Swap};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
-use crate::Host;
+use crate::{Host, Instance, is_public};
 
 const MAX_BODY: usize = 1024 * 1024;
 
-/// A host for trying a plugin on your own computer: the real network, secrets from
+/// An instance for trying a plugin on your own computer: the real network, secrets from
 /// `PLUGIN_SECRET_<NAME>` environment variables, and storage and managed secrets in JSON files. The
 /// files are **not encrypted**, and locks hold only within this process.
 pub struct DevHost {
@@ -37,6 +39,9 @@ impl File {
         let (answer, changed) = with(&mut stored);
         if changed {
             let bytes = serde_json::to_vec_pretty(&stored).map_err(text)?;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(text)?;
+            }
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);
             #[cfg(unix)]
@@ -64,18 +69,36 @@ impl File {
 }
 
 impl DevHost {
-    /// Keeps its files in the folder `dir`: `.plugin-storage.json` and `.plugin-secrets.json`.
+    /// Keeps `storage.json` and `secrets.json` in the folder `dir`, which it makes when it needs to.
     pub fn new(dir: &Path) -> anyhow::Result<Self> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
+            .dns_resolver(PublicOnly)
             .build()?;
         let file = |name| File(Mutex::new(dir.join(name)));
         Ok(Self {
             client,
-            storage: file(".plugin-storage.json"),
-            managed: file(".plugin-secrets.json"),
+            storage: file("storage.json"),
+            managed: file("secrets.json"),
             locks: Mutex::default(),
+        })
+    }
+}
+
+/// Finds only public addresses, so a domain cannot lead into the network this runs in. The
+/// connection goes to an address found here, so it cannot change in between.
+struct PublicOnly;
+
+impl Resolve for PublicOnly {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            let public: Vec<SocketAddr> = found.filter(|a| is_public(a.ip())).collect();
+            if public.is_empty() {
+                return Err(format!("`{}` has no public address", name.as_str()).into());
+            }
+            Ok(Box::new(public.into_iter()) as Addrs)
         })
     }
 }
@@ -86,8 +109,6 @@ fn text(error: impl Into<anyhow::Error>) -> String {
 }
 
 impl Host for DevHost {
-    type Lock = tokio::sync::OwnedMutexGuard<()>;
-
     async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, String> {
         let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(text)?;
         let mut builder = self.client.request(method, &request.url);
@@ -121,6 +142,15 @@ impl Host for DevHost {
         // The prefix keeps a manifest from naming any other variable, such as a cloud key.
         Ok(std::env::var(format!("PLUGIN_SECRET_{name}")).ok())
     }
+
+    fn log(&self, message: &str) {
+        // Debug escapes what a terminal would act on.
+        eprintln!("[plugin] {message:?}");
+    }
+}
+
+impl Instance for DevHost {
+    type Lock = tokio::sync::OwnedMutexGuard<()>;
 
     async fn managed_get(&self, name: &str) -> Result<Option<String>, String> {
         self.managed.get(name)
@@ -168,10 +198,5 @@ impl Host for DevHost {
 
     async fn storage_delete(&self, key: &str) -> Result<(), String> {
         self.storage.delete(key)
-    }
-
-    fn log(&self, message: &str) {
-        // Debug escapes what a terminal would act on.
-        eprintln!("[plugin] {message:?}");
     }
 }

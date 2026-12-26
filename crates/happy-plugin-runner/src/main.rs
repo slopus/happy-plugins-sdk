@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
-use happy_plugin_runner::{Bundle, DevHost, Limits, Plugin};
+use happy_plugin_runner::{Bundle, DevHost, Limits, Network, Plugin, Setup};
 use serde_json::Value;
 
 /// Each call has its own stack, so Rust's default of 1 MiB would be most of a plugin's memory.
@@ -11,13 +11,15 @@ const STACK: &str = "target.wasm32-unknown-unknown.rustflags=['-Clink-arg=-zstac
 const USAGE: &str = "\
 Build and run plugins.
 
-  happy-plugin build [DIR]                 Build the plugin in DIR into DIR/dist
-  happy-plugin check [DIR]                 Check the built plugin in DIR/dist
-  happy-plugin run DIR TOOL [INPUT_JSON]   Run one tool of the built plugin
+  happy-plugin build [DIR]                  Build the plugin in DIR into DIR/dist
+  happy-plugin check [DIR]                  Check the built plugin in DIR/dist
+  happy-plugin verify [DIR]                 Run its own check of the secrets it is given
+  happy-plugin setup DIR [ANSWERS_JSON]     Set up an instance: shows its form, or sends the answers
+  happy-plugin run DIR TOOL [INPUT_JSON]    Run one of the instance's tools
 
-DIR is the current folder unless given. `run` reads secret NAME from the environment variable
-PLUGIN_SECRET_NAME. It keeps storage in DIR/.plugin-storage.json and managed secrets, unencrypted, in
-DIR/.plugin-secrets.json: keep both out of version control.";
+DIR is the current folder unless given. Secret NAME comes from the environment variable
+PLUGIN_SECRET_NAME. PLUGIN_INSTANCE names the instance, `default` unless given. It is kept in
+DIR/.plugin/INSTANCE, its managed secrets unencrypted: keep DIR/.plugin out of version control.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +29,10 @@ fn main() -> ExitCode {
         ["build", dir] => build(Path::new(dir)),
         ["check"] => check(Path::new(".")),
         ["check", dir] => check(Path::new(dir)),
+        ["verify"] => verify(Path::new(".")),
+        ["verify", dir] => verify(Path::new(dir)),
+        ["setup", dir] => setup(Path::new(dir), None),
+        ["setup", dir, answers] => setup(Path::new(dir), Some(answers)),
         ["run", dir, tool] => run(Path::new(dir), tool, "{}"),
         ["run", dir, tool, input] => run(Path::new(dir), tool, input),
         _ => {
@@ -108,16 +114,79 @@ fn check(dir: &Path) -> Result<()> {
     open(dir).map(|(bundle, _)| describe(&bundle))
 }
 
+fn verify(dir: &Path) -> Result<()> {
+    let (_, plugin) = open(dir)?;
+    let (_, host) = instance(dir)?;
+    block_on(plugin.verify(&host))??;
+    println!("Verified: it can have instances.");
+    Ok(())
+}
+
+fn setup(dir: &Path, answers: Option<&str>) -> Result<()> {
+    let answers = answers.map(serde_json::from_str).transpose();
+    let answers = answers.context("the answers are not JSON")?;
+    let (_, plugin) = open(dir)?;
+    let (kept, host) = instance(dir)?;
+    // An app verifies once, when the plugin is added. Here, the secrets may differ every time.
+    block_on(plugin.verify(&host))?.context("it does not work with its secrets")?;
+    match block_on(plugin.setup(answers, &host))?? {
+        Setup::Ask(form) => {
+            println!("{}", serde_json::to_string_pretty(&form)?);
+            eprintln!("Answer with: happy-plugin setup DIR '{{\"name\": answer, ...}}'");
+        }
+        Setup::Done => {
+            ready(&kept)?;
+            println!("The instance is ready.");
+        }
+    }
+    Ok(())
+}
+
 fn run(dir: &Path, tool: &str, input: &str) -> Result<()> {
     let input = serde_json::from_str(input).context("the input is not JSON")?;
     let (_, plugin) = open(dir)?;
-    let host = DevHost::new(dir)?;
+    let (kept, host) = instance(dir)?;
+    if !kept.join(READY).exists() {
+        // Many plugins ask nothing.
+        block_on(plugin.verify(&host))?.context("it does not work with its secrets")?;
+        let setup = block_on(plugin.setup(None, &host))??;
+        ensure!(
+            setup == Setup::Done,
+            "the instance is not set up; run `happy-plugin setup`"
+        );
+        ready(&kept)?;
+    }
+    let result = block_on(plugin.call(tool, input, &host))??;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+/// In an instance's folder once its setup is done.
+const READY: &str = "ready";
+
+fn ready(kept: &Path) -> Result<()> {
+    std::fs::create_dir_all(kept)?;
+    Ok(std::fs::write(kept.join(READY), "")?)
+}
+
+/// The instance to use and the folder it is kept in.
+fn instance(dir: &Path) -> Result<(PathBuf, DevHost)> {
+    let name = std::env::var("PLUGIN_INSTANCE").unwrap_or_else(|_| "default".into());
+    ensure!(
+        !name.is_empty()
+            && (name.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "PLUGIN_INSTANCE must be letters, digits, hyphens and underscores"
+    );
+    let kept = dir.join(".plugin").join(name);
+    let host = DevHost::new(&kept)?;
+    Ok((kept, host))
+}
+
+fn block_on<T>(future: impl Future<Output = T>) -> Result<T> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(plugin.call(tool, input, &host))?;
-    println!("{}", serde_json::to_string_pretty(&result)?);
-    Ok(())
+    Ok(runtime.block_on(future))
 }
 
 fn open(dir: &Path) -> Result<(Bundle, Plugin)> {
@@ -137,7 +206,18 @@ fn describe(bundle: &Bundle) {
     let tools: Vec<&str> = m.tools.iter().map(|t| t.name.as_str()).collect();
     println!("{} {} ({})", m.name, m.version, m.id);
     println!("  tools   {}", tools.join(", "));
-    println!("  hosts   {}", m.hosts.join(", "));
+    match &m.network {
+        Network::Domains(domains) if domains.is_empty() => println!("  network none"),
+        Network::Domains(domains) => println!("  network {}", domains.join(", ")),
+        Network::Unrestricted => println!("  network unrestricted: any domain on the internet"),
+    }
+    for secret in &m.secrets {
+        let optional = if secret.optional { " (optional)" } else { "" };
+        println!(
+            "  secret  {}{optional}: {}",
+            secret.name, secret.description
+        );
+    }
     println!("  module  {} KiB", bundle.wasm.len().div_ceil(1024));
     println!("  images  {}", bundle.images.len());
 }

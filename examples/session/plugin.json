@@ -5,10 +5,10 @@
   "version": "0.1.0",
   "description": "Signs in to the demo API at dummyjson.com, and keeps the session.",
   "icon": "images/icon.png",
-  "hosts": ["dummyjson.com"],
+  "network": { "domains": ["dummyjson.com"] },
   "secrets": [
-    { "name": "USERNAME", "description": "Your username, such as the demo user `emilys`." },
-    { "name": "PASSWORD", "description": "Your password: `emilyspass` for the demo user." }
+    { "name": "USERNAME", "description": "The account's username, such as the demo user `emilys`." },
+    { "name": "PASSWORD", "description": "The account's password: `emilyspass` for the demo user." }
   ],
   "tools": [
     {

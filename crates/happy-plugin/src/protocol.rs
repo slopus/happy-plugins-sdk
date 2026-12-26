@@ -18,7 +18,11 @@ pub struct Event {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
-    /// The first event: run this tool.
+    /// A first event: check that the plugin works with the secrets it was given.
+    Verify,
+    /// A first event: set up an instance, with the answers to the form shown before, if any.
+    Setup { answers: Option<Value> },
+    /// A first event: run this tool.
     Tool { name: String, input: Value },
     /// The answer to one of the plugin's requests.
     Reply { id: u32, reply: Reply },
@@ -35,7 +39,7 @@ pub struct Output {
     pub cancel: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<String>,
-    /// The tool's result, which ends the call. Without one the plugin waits for a reply.
+    /// The call's result, which ends the call. Without one the plugin waits for a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Reply>,
 }
@@ -86,6 +90,16 @@ pub enum Operation {
     StorageDelete {
         key: String,
     },
+}
+
+/// How far the setup of an instance is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Setup {
+    /// Show this Gen UI form, then run setup again with its answers.
+    Ask(Value),
+    /// The instance is ready for use.
+    Done,
 }
 
 /// `{"ok": …}` or `{"error": "…"}`.

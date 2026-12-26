@@ -1,4 +1,4 @@
-//! Signs in with a username and password a person gave, and keeps the session itself.
+//! Signs in with the username and password its operator gave. Each instance keeps its own session.
 
 use happy_plugin::{Result, http, json, managed, now_ms, secret};
 use serde::{Deserialize, Serialize};
@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 const API: &str = "https://dummyjson.com/auth";
 const MINUTES: u64 = 30;
 
-/// Kept as the plugin's own secret `session`.
+/// Kept as the instance's own secret `session`.
 #[derive(Serialize, Deserialize)]
 struct Session {
     tokens: Tokens,
@@ -36,6 +36,11 @@ async fn session() -> Result<Session> {
         Ok(Session { tokens, expires_at })
     })
     .await
+}
+
+/// Runs when the plugin is added: do the username and password work?
+async fn verify() -> Result<()> {
+    sign_in().await.map(drop)
 }
 
 async fn sign_in() -> Result<Tokens> {
@@ -71,4 +76,7 @@ async fn who_am_i(_: Nothing) -> Result<Account> {
     request.send().await?.ok()?.json()
 }
 
-happy_plugin::tools! { "who_am_i" => who_am_i }
+happy_plugin::plugin! {
+    verify: verify,
+    tools: { "who_am_i" => who_am_i },
+}

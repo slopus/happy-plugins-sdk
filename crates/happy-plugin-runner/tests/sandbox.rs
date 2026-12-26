@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use futures_util::future::{join_all, select};
 use happy_plugin_runner::{
-    Bundle, CallError, DevHost, FetchRequest, FetchResponse, Host, Limits, Plugin, Swap,
+    Bundle, CallError, DevHost, FetchRequest, FetchResponse, Host, Instance, Limits, Network,
+    Plugin, Setup, Swap,
 };
 use serde_json::{Value, json};
 use tokio::sync::{OwnedMutexGuard, Semaphore};
@@ -63,8 +64,6 @@ fn session_api(path: &str) -> Value {
 }
 
 impl Host for TestHost {
-    type Lock = OwnedMutexGuard<()>;
-
     async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, String> {
         if let Some(path) = request.url.strip_prefix("https://dummyjson.com/auth/") {
             let body = session_api(path).to_string();
@@ -75,6 +74,18 @@ impl Host for TestHost {
                 status: 200,
                 headers: vec![],
                 body,
+            });
+        }
+        if request.url == "https://api.github.com/rate_limit" {
+            let good = |(_, v): &(String, String)| v == "Bearer t0ken";
+            return Ok(FetchResponse {
+                status: if request.headers.iter().any(good) {
+                    200
+                } else {
+                    401
+                },
+                headers: vec![],
+                body: "{}".into(),
             });
         }
         let name = request.url.rsplit_once("/repos/").unwrap().1.to_owned();
@@ -93,6 +104,12 @@ impl Host for TestHost {
     async fn secret(&self, _: &str) -> Result<Option<String>, String> {
         Ok(self.token.clone())
     }
+    fn log(&self, _: &str) {}
+}
+
+impl Instance for TestHost {
+    type Lock = OwnedMutexGuard<()>;
+
     async fn managed_get(&self, name: &str) -> Result<Option<String>, String> {
         tokio::task::yield_now().await;
         Ok(self.managed.lock().unwrap().get(name).cloned())
@@ -135,7 +152,6 @@ impl Host for TestHost {
         self.storage.lock().unwrap().remove(key);
         Ok(())
     }
-    fn log(&self, _: &str) {}
 }
 
 /// An example, built by the command people use.
@@ -239,6 +255,114 @@ async fn fetches_with_a_secret_when_it_is_set() {
         assert_eq!(sent.url, "https://api.github.com/repos/a/b");
         let sent = sent.headers.into_iter().find(|(n, _)| n == "authorization");
         assert_eq!(sent.map(|(_, v)| v), token.map(|t| format!("Bearer {t}")));
+    }
+}
+
+#[tokio::test]
+async fn verifies_with_the_given_secrets_before_any_instance() {
+    let given = |token: &str| TestHost {
+        token: Some(token.into()),
+        ..TestHost::default()
+    };
+    // The secret is optional, and is checked only when it is there.
+    assert_eq!(hello().verify(&TestHost::default()).await, Ok(()));
+    assert_eq!(hello().verify(&given("t0ken")).await, Ok(()));
+    let bad = hello().verify(&given("bad")).await;
+    assert!(matches!(bad, Err(CallError::Failed(why)) if why.contains("401")));
+
+    // A required one that is missing fails before the plugin runs.
+    let host = TestHost::default();
+    let missing = session().verify(&host).await;
+    let why = "The secret `USERNAME` is not set.".to_owned();
+    assert_eq!(missing, Err(CallError::Failed(why)));
+    assert_eq!(host.count("login"), 0);
+
+    let host = TestHost::signed_up();
+    assert_eq!(session().verify(&host).await, Ok(()));
+    assert_eq!(host.count("login"), 1);
+    assert!(host.managed.lock().unwrap().is_empty());
+}
+
+/// Verifying reaches no instance, even when the host has one.
+#[tokio::test]
+async fn verifying_has_no_storage_and_no_managed_secrets() {
+    let requests: Vec<Value> = ["storage_get", "storage_set", "storage_delete", "storage_swap"]
+        .iter()
+        .chain(&["managed_get", "managed_set", "managed_delete", "managed_lock"])
+        .zip(1..)
+        .map(|(op, id)| json!({"id": id, "op": op, "key": "k", "name": "n", "value": "v", "new": "v", "old": null}))
+        .collect();
+    // Fails the call if any answer has `"ok"`: the plugin ends only on its ninth event.
+    let asks = json!({ "requests": requests }).to_string();
+    let done = json!({"result": {"ok": null}}).to_string();
+    let step = format!(
+        r#"(local $at i32)
+           (local.set $at (local.get 0))
+           (block $end (loop $next
+             (br_if $end (i32.ge_u (local.get $at) (i32.add (local.get 0) (local.get 1))))
+             (if (i32.eq (i32.load (local.get $at)) (i32.const 0x3a226b6f)) (then unreachable))
+             (local.set $at (i32.add (local.get $at) (i32.const 1)))
+             (br $next)))
+           (i32.store (i32.const 8000) (i32.add (i32.load (i32.const 8000)) (i32.const 1)))
+           (if (result i64) (i32.eq (i32.load (i32.const 8000)) (i32.const 1))
+             (then (i64.const {}))
+             (else (if (result i64) (i32.eq (i32.load (i32.const 8000)) (i32.const 9))
+               (then (i64.const {})) (else (i64.const {})))))"#,
+        asks.len(),
+        (asks.len() as u64) << 32 | done.len() as u64,
+        // `{}`, the end of `{"result":{"ok":null}}` is no JSON, so a place of its own.
+        ((asks.len() + done.len()) as u64) << 32 | 2,
+    );
+    let plugin = module(ALLOC, &step, &format!("{asks}{done}{{}}"));
+    let host = TestHost::default();
+    assert_eq!(plugin.verify(&host).await, Ok(()));
+    assert!(host.storage.lock().unwrap().is_empty());
+    assert!(host.managed.lock().unwrap().is_empty());
+    // The same requests of an instance do succeed.
+    let set_up = plugin.setup(None, &host).await;
+    assert!(matches!(set_up, Err(CallError::Stopped(why)) if why.contains("panicked")));
+}
+
+#[tokio::test]
+async fn sets_up_each_instance_by_its_answers() {
+    let (plugin, ada, bob) = (hello(), TestHost::default(), TestHost::default());
+    for (host, greeting) in [(&ada, "Hi"), (&bob, "Yo")] {
+        let Ok(Setup::Ask(form)) = plugin.setup(None, host).await else {
+            panic!("no form");
+        };
+        assert_eq!(form["children"][0]["name"], "greeting");
+        assert_eq!(form["children"][0]["default"], "Hello");
+        // Left empty: it asks again.
+        let empty = plugin.setup(Some(json!({"greeting": null})), host).await;
+        assert_eq!(empty, Ok(Setup::Ask(form)));
+        let answers = json!({"greeting": greeting});
+        assert_eq!(plugin.setup(Some(answers), host).await, Ok(Setup::Done));
+        // Once more shows what it is.
+        let again = plugin.setup(None, host).await;
+        assert!(matches!(again, Ok(Setup::Ask(f)) if f["children"][0]["default"] == greeting));
+    }
+    for (host, expected) in [(&ada, "Hi, Eve!"), (&bob, "Yo, Eve!")] {
+        let result = plugin.call("hello", json!({"name": "Eve"}), host).await;
+        assert_eq!(result.unwrap()["greeting"], expected);
+    }
+
+    let wrong = plugin.setup(Some(json!({"greeting": 1})), &ada).await;
+    assert!(matches!(wrong, Err(CallError::Failed(_))));
+    // One that asks nothing is ready at once.
+    let nothing = session().setup(None, &TestHost::default()).await;
+    assert_eq!(nothing, Ok(Setup::Done));
+}
+
+#[tokio::test]
+async fn refuses_a_setup_that_is_not_one() {
+    for (answer, why) in [
+        (json!("later"), "its setup is not valid"),
+        (json!({"ask": "a password"}), "its form is not an object"),
+    ] {
+        let output = json!({"result": {"ok": answer}}).to_string();
+        let plugin = module(ALLOC, &format!("(i64.const {})", output.len()), &output);
+        let set_up = plugin.setup(None, &TestHost::default()).await;
+        assert_eq!(set_up, Err(CallError::Stopped(why.into())));
     }
 }
 
@@ -397,6 +521,19 @@ async fn managed_secrets_are_apart_from_given_ones() {
     assert_eq!(host.storage_get("GITHUB_TOKEN").await, Ok(None));
     let managed = host.managed_get("GITHUB_TOKEN").await;
     assert_eq!(managed, Ok(Some("mine".into())));
+}
+
+#[tokio::test]
+async fn the_dev_host_does_not_connect_to_private_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = FetchRequest {
+        method: "GET".into(),
+        url: "https://localhost/".into(),
+        headers: vec![],
+        body: None,
+    };
+    let answer = DevHost::new(dir.path()).unwrap().fetch(request).await;
+    assert!(answer.unwrap_err().contains("no public address"));
 }
 
 #[tokio::test]
@@ -606,11 +743,15 @@ fn checks_the_manifest_and_images() {
         ("/icon", json!("../icon.png")),
         ("/icon", json!("/etc/icon.png")),
         ("/icon", json!("bad.png")),
-        ("/hosts/0", json!("*.github.com")),
-        ("/hosts/0", json!("API.github.com")),
-        ("/hosts/0", json!("localhost")),
-        ("/hosts/0", json!("127.0.0.1")),
-        ("/hosts/0", json!("a.com/path")),
+        ("/network", json!("everything")),
+        ("/network", json!(["api.github.com"])),
+        ("/network", json!({"unrestricted": true})),
+        ("/network/domains/0", json!("*.github.com")),
+        ("/network/domains/0", json!("API.github.com")),
+        ("/network/domains/0", json!("localhost")),
+        ("/network/domains/0", json!("api.github.com.")),
+        ("/network/domains/0", json!("127.0.0.1")),
+        ("/network/domains/0", json!("a.com/path")),
         ("/secrets/0/name", json!("token")),
         ("/secrets/0/optional", json!("yes")),
         ("/tools", json!([])),
@@ -622,6 +763,12 @@ fn checks_the_manifest_and_images() {
         *manifest.pointer_mut(at).unwrap() = bad.clone();
         assert!(read(&manifest).is_err(), "{at} = {bad} was accepted");
     }
+    let mut open = good.clone();
+    open["network"] = json!("unrestricted");
+    assert_eq!(read(&open).unwrap().manifest.network, Network::Unrestricted);
+    open.as_object_mut().unwrap().remove("network");
+    let closed = read(&open).unwrap().manifest.network;
+    assert_eq!(closed, Network::Domains(vec![]));
     let mut unknown = good;
     unknown["extra"] = json!(1);
     assert!(read(&unknown).is_err());

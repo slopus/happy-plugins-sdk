@@ -20,7 +20,16 @@ must not change until the next event.
 
 ## A call
 
-The host makes a new instance and gives it a `tool` event:
+The host instantiates the module anew and gives it one first event, which says what to run:
+
+| First event | When | `result` if it went well |
+| --- | --- | --- |
+| `{"type": "verify"}` | The plugin was added, and its secrets are given. | Anything. An error means it cannot have instances. |
+| `{"type": "setup", "answers"}` | An instance is made or changed. | `"done"`, or `{"ask": <form>}`. |
+| `{"type": "tool", "name", "input"}` | A tool is called. | The tool's result. |
+
+`answers` is `null` at first. After an `ask`, the host shows the form and starts another `setup` call
+with its answers. For example:
 
 ```json
 { "type": "tool", "now": 1767225600000, "name": "hello", "input": { "name": "Ada" } }
@@ -43,7 +52,7 @@ order:
 { "type": "reply", "now": 1767225600005, "id": 1, "reply": { "ok": "3" } }
 ```
 
-An output with a `result` ends the call. Requests still open are canceled, and the instance is dropped.
+An output with a `result` ends the call. Requests still open are canceled, and the module's instance is dropped.
 
 ```json
 { "result": { "ok": { "greeting": "Hello, Ada!" } } }
@@ -55,6 +64,39 @@ Unix epoch.
 - A request's `id` is a number from 1 up, higher than any the plugin used before in the call.
 - `cancel` lists requests whose answer is no longer wanted. What they did may already be done. An `id`
   the host does not know is ignored.
+
+## Forms
+
+A form is a Gen UI card, a JSON object with inputs as `children` and a button that submits it:
+
+```json
+{
+  "type": "card",
+  "title": "Which city?",
+  "children": [
+    { "type": "textfield", "name": "city", "label": "City", "required": true },
+    { "type": "toggle", "name": "alerts", "label": "Warn of storms" },
+    { "type": "select", "name": "units", "label": "Units", "options": [
+      { "value": "metric", "label": "Metric" }, { "value": "imperial", "label": "Imperial" }
+    ] }
+  ],
+  "actions": [{ "type": "button", "label": "Save", "action": { "type": "submit" } }]
+}
+```
+
+The answers are an object by the inputs' names:
+
+```json
+{ "city": "Lisbon", "alerts": true, "units": { "selected": ["metric"], "other": null } }
+```
+
+- A `name` is a lowercase letter, then up to 63 lowercase letters, digits and underscores.
+- A text field left empty is `null`. Its `default` is what it starts with, and its `kind` is `text`,
+  `multiline`, `email`, `url`, `number` or `date`.
+- A button may add fixed answers, to tell several apart:
+  `{"type": "submit", "values": {"next": "skip"}}`.
+
+The runner checks only that a form is an object. What it may contain is up to the app that shows it.
 
 ## Requests
 
@@ -75,8 +117,9 @@ Unix epoch.
 Rust SDK keeps JSON in it. `storage_swap` sets `new` only if the key holds `old`, where `null` means
 nothing, and otherwise answers what it holds.
 
-`secret` reads the manifest's `secrets`. The `managed_` requests are for the plugin's own secrets, which
-the manifest does not list and which never mix with those. Their names are 1 to 256 bytes and their
+`secret` reads the manifest's `secrets`, the same for all instances. The `managed_` and `storage_`
+requests are for one instance, so during `verify` each is an error. Managed secrets are the plugin's own:
+the manifest does not list them, and they never mix with those it lists. Their names are 1 to 256 bytes and their
 values text of at most 64 KiB. A lock is held until its request is canceled, even after the answer, or the
 call ends. A request that waits for a lock does not count towards the requests open at once.
 

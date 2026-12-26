@@ -28,13 +28,49 @@ pub struct Manifest {
     /// PNGs.
     #[serde(default)]
     pub screenshots: Vec<String>,
-    /// The hosts it may send HTTPS requests to, each exactly, such as `api.example.com`.
+    /// Where it may send HTTPS requests. Nowhere unless given.
     #[serde(default)]
-    pub hosts: Vec<String>,
-    /// What a person gives the plugin, such as an API key. It only reads them.
+    pub network: Network,
+    /// What the operator gives the plugin when adding it, such as an API key. It only reads them.
     #[serde(default)]
     pub secrets: Vec<Secret>,
     pub tools: Vec<Tool>,
+}
+
+/// `{"domains": ["api.example.com"]}` or `"unrestricted"`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Network {
+    /// These domains, each exactly.
+    Domains(Vec<String>),
+    /// Any domain on the internet.
+    Unrestricted,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self::Domains(Vec::new())
+    }
+}
+
+impl Network {
+    /// Whether it allows a host, as the `url` crate reads it.
+    pub(crate) fn allows(&self, host: &str) -> bool {
+        match self {
+            Self::Domains(domains) => domains.iter().any(|d| d == host),
+            Self::Unrestricted => is_domain(host),
+        }
+    }
+}
+
+/// A plain lowercase domain name, not an IP address or a name such as `localhost`.
+fn is_domain(host: &str) -> bool {
+    // Exactly as `url` reads it, so the sandbox compares like with like.
+    let read = url::Url::parse(&format!("https://{host}/")).ok();
+    read.is_some_and(|u| matches!(u.host(), Some(url::Host::Domain(d)) if d == host))
+        && host.contains('.')
+        && !host.ends_with('.')
+        && (host.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,17 +125,13 @@ impl Manifest {
             self.screenshots.len() <= MAX_SCREENSHOTS,
             "at most {MAX_SCREENSHOTS} screenshots"
         );
-        for host in &self.hosts {
-            // Exactly as `url` reads it, so the sandbox compares like with like.
-            let read = url::Url::parse(&format!("https://{host}/")).ok();
-            let same = read
-                .is_some_and(|u| matches!(u.host(), Some(url::Host::Domain(d)) if d == host))
-                && host.contains('.')
-                && (host.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
-            ensure!(
-                same,
-                "`{host}` in `hosts` must be a plain lowercase domain name"
-            );
+        if let Network::Domains(domains) = &self.network {
+            for domain in domains {
+                ensure!(
+                    is_domain(domain),
+                    "`{domain}` in `network` must be a plain lowercase domain name"
+                );
+            }
         }
         for secret in &self.secrets {
             let name = &secret.name;

@@ -1,4 +1,4 @@
-//! HTTPS requests to the hosts the manifest lists. Bodies are UTF-8 text, and redirects are
+//! HTTPS requests to where the manifest's `network` allows. Bodies are UTF-8 text, and redirects are
 //! returned, not followed.
 
 use serde::{Serialize, de::DeserializeOwned};

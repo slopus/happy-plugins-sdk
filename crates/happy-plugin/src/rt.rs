@@ -1,4 +1,4 @@
-//! What `tools!` expands to. Not for plugins to call.
+//! What `plugin!` expands to. Not for plugins to call.
 //!
 //! The host drives the plugin: it gives one [`Event`], the plugin runs until it can only wait, and
 //! returns its new requests. Between events no code of the plugin is on any stack, so a waiting
@@ -14,7 +14,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use crate::protocol::{Event, EventKind, Operation, Output, Reply, Request};
+use crate::protocol::{Event, EventKind, Operation, Output, Reply, Request, Setup};
 use crate::{Error, Result};
 
 pub type Task = Pin<Box<dyn Future<Output = Result<Value>>>>;
@@ -124,6 +124,21 @@ impl Drop for Answer {
     }
 }
 
+pub fn verify<F>(verify: impl FnOnce() -> F + 'static) -> Task
+where
+    F: Future<Output = Result<()>>,
+{
+    Box::pin(async move { verify().await.map(|()| Value::Null) })
+}
+
+pub fn setup<I, F>(setup: impl FnOnce(Option<I>) -> F + 'static, answers: Option<Value>) -> Task
+where
+    I: DeserializeOwned,
+    F: Future<Output = Result<Setup>>,
+{
+    run(setup, answers.unwrap_or_default())
+}
+
 pub fn run<I, O, F>(tool: impl FnOnce(I) -> F + 'static, input: Value) -> Task
 where
     I: DeserializeOwned,
@@ -137,9 +152,17 @@ where
     })
 }
 
-pub fn unknown(tool: &str) -> Task {
-    let error = Error::new(format!("This plugin has no tool `{tool}`."));
-    Box::pin(async { Err(error) })
+/// For what the plugin does not define.
+pub fn missing(call: EventKind) -> Task {
+    Box::pin(async {
+        match call {
+            EventKind::Setup { .. } => Ok(serde_json::to_value(Setup::Done)?),
+            EventKind::Tool { name, .. } => {
+                Err(Error::new(format!("This plugin has no tool `{name}`.")))
+            }
+            EventKind::Verify | EventKind::Reply { .. } => Ok(Value::Null),
+        }
+    })
 }
 
 pub fn alloc(len: u32) -> *mut u8 {
@@ -154,11 +177,10 @@ pub unsafe fn take(ptr: *mut u8, len: u32) -> Box<[u8]> {
 }
 
 /// Handles one event, and answers where the output is: address and length.
-pub fn step(event: &[u8], tools: impl FnOnce(&str, Value) -> Task) -> u64 {
+pub fn step(event: &[u8], start: impl FnOnce(EventKind) -> Task) -> u64 {
     let event: Event = serde_json::from_slice(event).expect("the host sends valid events");
     runtime(|rt| rt.now = event.now);
     match event.kind {
-        EventKind::Tool { name, input } => TASK.set(Some(tools(&name, input))),
         EventKind::Reply { id, reply } => {
             // Woken outside `runtime`, since a waker may run any code.
             let waker = runtime(|rt| match rt.waiting.get_mut(&id) {
@@ -173,6 +195,7 @@ pub fn step(event: &[u8], tools: impl FnOnce(&str, Value) -> Task) -> u64 {
                 waker.wake();
             }
         }
+        call => TASK.set(Some(start(call))),
     }
     let result = poll();
     runtime(|rt| {

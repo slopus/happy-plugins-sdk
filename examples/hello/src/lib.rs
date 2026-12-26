@@ -1,5 +1,38 @@
-use happy_plugin::{Result, http, secret, storage, try_join_all};
+use happy_plugin::{Result, Setup, http, json, secret, storage, try_join_all};
 use serde::{Deserialize, Serialize};
+
+/// Runs when the plugin is added: does the token work, if there is one?
+async fn verify() -> Result<()> {
+    if secret("GITHUB_TOKEN").await.is_ok() {
+        github("rate_limit").await?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Answers {
+    greeting: Option<String>,
+}
+
+/// Runs when an instance is made: asks for its greeting until it gets one.
+async fn setup(answers: Option<Answers>) -> Result<Setup> {
+    if let Some(greeting) = answers.and_then(|a| a.greeting) {
+        storage::set("greeting", greeting.trim()).await?;
+        return Ok(Setup::Done);
+    }
+    Ok(Setup::Ask(json!({
+        "type": "card",
+        "title": "How should it greet people?",
+        "children": [{
+            "type": "textfield",
+            "name": "greeting",
+            "label": "Greeting",
+            "default": storage::get::<String>("greeting").await?.unwrap_or("Hello".into()),
+            "required": true,
+        }],
+        "actions": [{ "type": "button", "label": "Save", "action": { "type": "submit" } }],
+    })))
+}
 
 #[derive(Deserialize)]
 struct Hello {
@@ -16,8 +49,10 @@ struct Greeting {
 async fn hello(input: Hello) -> Result<Greeting> {
     let key = format!("greeted:{}", input.name);
     let times_greeted = storage::update(&key, |times: Option<u32>| times.unwrap_or(0) + 1).await?;
+    let greeting: Option<String> = storage::get("greeting").await?;
+    let greeting = greeting.unwrap_or("Hello".into());
     Ok(Greeting {
-        greeting: format!("Hello, {}!", input.name),
+        greeting: format!("{greeting}, {}!", input.name),
         times_greeted,
     })
 }
@@ -36,20 +71,25 @@ struct Repo {
 
 /// Looks them all up at once.
 async fn github_repos(input: Repos) -> Result<Vec<Repo>> {
-    // Works without it, at GitHub's lower rate limit.
-    let token = secret("GITHUB_TOKEN").await.ok();
-    let repo = async |name: &String| {
-        let url = format!("https://api.github.com/repos/{name}");
-        let mut request = http::get(url).header("user-agent", "hello-plugin");
-        if let Some(token) = &token {
-            request = request.header("authorization", format!("Bearer {token}"));
-        }
-        request.send().await?.ok()?.json()
-    };
+    let repo = async |name: &String| github(&format!("repos/{name}")).await?.json();
     try_join_all(input.repositories.iter().map(repo)).await
 }
 
-happy_plugin::tools! {
-    "hello" => hello,
-    "github_repos" => github_repos,
+/// Works without a token, at GitHub's lower rate limit.
+async fn github(path: &str) -> Result<http::Response> {
+    let mut request =
+        http::get(format!("https://api.github.com/{path}")).header("user-agent", "hello-plugin");
+    if let Ok(token) = secret("GITHUB_TOKEN").await {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    request.send().await?.ok()
+}
+
+happy_plugin::plugin! {
+    verify: verify,
+    setup: setup,
+    tools: {
+        "hello" => hello,
+        "github_repos" => github_repos,
+    },
 }

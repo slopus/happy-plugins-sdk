@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "description": "Greets people and looks up GitHub repositories.",
   "icon": "images/icon.png",
-  "hosts": ["api.github.com"],
+  "network": { "domains": ["api.github.com"] },
   "secrets": [
     {
       "name": "GITHUB_TOKEN",
@@ -16,7 +16,7 @@
   "tools": [
     {
       "name": "hello",
-      "description": "Greets `name`, and counts how often it has.",
+      "description": "Greets `name` with the greeting the instance was set up with, and counts how often it has.",
       "effect": "write",
       "parameters": {
         "type": "object",

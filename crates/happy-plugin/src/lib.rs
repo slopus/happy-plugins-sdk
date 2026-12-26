@@ -14,12 +14,18 @@
 //!     Ok(format!("Hello, {}!", input.name))
 //! }
 //!
-//! happy_plugin::tools! { "hello" => hello }
+//! happy_plugin::plugin! { tools: { "hello" => hello } }
 //! # fn main() {}
 //! ```
 //!
-//! Every call runs in a fresh instance, so a `static` never outlives a call. Keep what must last
-//! in [`storage`].
+//! Every call starts from nothing, so a `static` never outlives a call. Keep what must last in
+//! [`storage`].
+//!
+//! # Instances
+//!
+//! A plugin is added to an app once, by its operator, who gives it the manifest's secrets. After
+//! that it can have any number of instances, each set up by whoever uses it, and each with its own
+//! [`storage`] and [`managed`] secrets. See [`plugin!`] for the code that runs at each point.
 //!
 //! # Concurrency
 //!
@@ -37,6 +43,7 @@ pub use serde;
 pub use serde_json::{self, Value, json};
 
 use protocol::Operation;
+pub use protocol::Setup;
 
 /// Why a tool failed: a message for whoever called it. `?` makes one from any error.
 #[derive(Debug)]
@@ -63,8 +70,9 @@ impl<E: std::error::Error> From<E> for Error {
     }
 }
 
-/// The value of one of the manifest's `secrets`, which a person gives the plugin and it only reads.
-/// Fails when it is not set. For those the plugin makes itself, see [`managed`].
+/// The value of one of the manifest's `secrets`, which the operator gives the plugin when adding it.
+/// The same for every instance. Fails when it is not set. For those the plugin makes itself, see
+/// [`managed`].
 pub async fn secret(name: &str) -> Result<String> {
     rt::host(Operation::Secret { name: name.into() }).await
 }
@@ -81,9 +89,9 @@ pub fn log(message: impl Into<String>) {
     rt::log(message.into());
 }
 
-/// The plugin's own secrets, which it gets and keeps itself, such as the session or the OAuth tokens it signed in
-/// for, each under a name of its choice. The manifest does not list them. The host keeps them as
-/// secrets, apart from [`storage`] and from what a person gave.
+/// The instance's own secrets, which the plugin gets and keeps itself, such as a session or OAuth
+/// tokens, each under a name of its choice. The manifest does not list them. The host keeps them as
+/// secrets, apart from [`storage`] and from what the operator gave.
 pub mod managed {
     use serde::{Serialize, de::DeserializeOwned};
 
@@ -136,7 +144,7 @@ pub mod managed {
     }
 }
 
-/// The plugin's own storage, which outlives a call. Calls that run at once share it, so change a
+/// The instance's own storage, which outlives a call. Calls that run at once share it, so change a
 /// value that depends on itself with [`update`](storage::update).
 pub mod storage {
     use serde::{Serialize, de::DeserializeOwned};
@@ -193,11 +201,37 @@ pub mod storage {
     }
 }
 
-/// Exports the plugin's tools: each name in `plugin.json` with the `async fn` that runs it, which
-/// takes one deserializable input and returns [`Result`] of something serializable.
+/// Exports the plugin: its `tools`, and optionally what runs before them.
+///
+/// ```
+/// # use happy_plugin::{Result, Setup, Value};
+/// # async fn verify() -> Result<()> { Ok(()) }
+/// # async fn setup(_: Option<Value>) -> Result<Setup> { Ok(Setup::Done) }
+/// # async fn hello(_: Value) -> Result<()> { Ok(()) }
+/// happy_plugin::plugin! {
+///     verify: verify,
+///     setup: setup,
+///     tools: { "hello" => hello },
+/// }
+/// # fn main() {}
+/// ```
+///
+/// - `verify` is an `async fn() -> Result<()>` that runs when the plugin is added, before it has any
+///   instance. It checks that the plugin works with the secrets it was given: an error means that no
+///   instance can be made. It has no [`storage`] and no [`managed`] secrets.
+/// - `setup` is an `async fn(Option<Answers>) -> Result<Setup>` that makes an instance ready. It
+///   first gets `None`, and answers [`Setup::Done`] or a form to show, [`Setup::Ask`]. It then gets
+///   the form's answers, keeps what it needs in [`storage`], and answers the same way again.
+///   Setting up an instance once more starts with `None`, too.
+/// - `tools` has each name in `plugin.json` with the `async fn` that runs it, which takes one
+///   deserializable input and returns [`Result`] of something serializable.
 #[macro_export]
-macro_rules! tools {
-    ($($name:literal => $run:path),+ $(,)?) => {
+macro_rules! plugin {
+    (
+        $(verify: $verify:path,)?
+        $(setup: $setup:path,)?
+        tools: { $($name:literal => $run:path),+ $(,)? } $(,)?
+    ) => {
         #[unsafe(no_mangle)]
         extern "C" fn plugin_alloc(len: u32) -> *mut u8 {
             $crate::rt::alloc(len)
@@ -207,10 +241,13 @@ macro_rules! tools {
         /// The host passes a buffer it got from `plugin_alloc`, filled, once.
         #[unsafe(no_mangle)]
         unsafe extern "C" fn plugin_step_v1(ptr: *mut u8, len: u32) -> u64 {
+            use $crate::protocol::EventKind;
             let event = unsafe { $crate::rt::take(ptr, len) };
-            $crate::rt::step(&event, |name, input| match name {
-                $($name => $crate::rt::run($run, input),)+
-                _ => $crate::rt::unknown(name),
+            $crate::rt::step(&event, |call| match call {
+                $(EventKind::Verify => $crate::rt::verify($verify),)?
+                $(EventKind::Setup { answers } => $crate::rt::setup($setup, answers),)?
+                $(EventKind::Tool { name, input } if name == $name => $crate::rt::run($run, input),)+
+                call => $crate::rt::missing(call),
             })
         }
     };
