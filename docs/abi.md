@@ -1,32 +1,61 @@
 # The interface between a plugin and its host
 
-`plugin.wasm` is a core WebAssembly module for `wasm32`, without a start function. Messages are UTF-8
-JSON in the plugin's memory.
+`plugin.wasm` is a core WebAssembly module for `wasm32`. It has no start function and **imports
+nothing**: it is a state machine that the host drives. The host gives it an event, it runs until it can
+only wait, and it returns what it wants done. While it waits, none of its code is running.
 
-## What the module has
+Messages are UTF-8 JSON in the plugin's memory.
+
+## What the module exports
 
 | | |
 | --- | --- |
-| export `memory` | Its one memory. |
-| export `plugin_alloc(len: i32) -> i32` | Allocates `len` bytes and returns their address. |
-| export `plugin_call(ptr: i32, len: i32) -> i64` | Answers the call in that buffer. |
-| import `plugin_v1` `call(ptr: i32, len: i32) -> i64` | Asks the host. The only import there is. |
+| `memory` | Its one memory. |
+| `plugin_alloc(len: i32) -> i32` | Allocates `len` bytes and returns their address. |
+| `plugin_step_v1(ptr: i32, len: i32) -> i64` | Handles the event in that buffer and returns its output. |
 
-An `i64` result is a buffer: its address in the high 32 bits, its length in the low 32. The host puts
-every message it sends in a buffer from `plugin_alloc`, which then belongs to the plugin. The plugin
-may not call the host from `plugin_alloc`.
+The host puts each event in a buffer from `plugin_alloc`, which then belongs to the plugin. The output's
+address is in the high 32 bits of the result and its length in the low 32. It stays the plugin's, and
+must not change until the next event.
 
 ## A call
 
-The host makes a new instance, sends one call, reads the answer and drops the instance.
+The host makes a new instance and gives it a `tool` event:
 
 ```json
-{ "type": "tool", "name": "hello", "input": { "name": "Ada" } }
+{ "type": "tool", "now": 1767225600000, "name": "hello", "input": { "name": "Ada" } }
 ```
 
-Every answer, in both directions, is `{"ok": <value>}` or `{"error": "<message>"}`.
+The plugin returns an output. Every field is optional:
 
-## What a plugin asks
+```json
+{
+  "requests": [{ "id": 1, "op": "storage_get", "key": "greeted" }],
+  "cancel": [],
+  "logs": ["Looking it up"]
+}
+```
+
+The host runs all open requests at once, up to its limit, and gives each answer as it comes, in any
+order:
+
+```json
+{ "type": "reply", "now": 1767225600005, "id": 1, "reply": { "ok": "3" } }
+```
+
+An output with a `result` ends the call. Requests still open are canceled, and the instance is dropped.
+
+```json
+{ "result": { "ok": { "greeting": "Hello, Ada!" } } }
+```
+
+`reply` and `result` are `{"ok": <value>}` or `{"error": "<message>"}`. `now` is in milliseconds since the
+Unix epoch.
+
+- A request's `id` is a number from 1 up, higher than any the plugin used before in the call.
+- `cancel` lists requests whose answer is no longer wanted. What they did may already be done.
+
+## Requests
 
 | Request | `ok` |
 | --- | --- |
@@ -34,17 +63,17 @@ Every answer, in both directions, is `{"ok": <value>}` or `{"error": "<message>"
 | `{"op": "secret", "name"}` | the value |
 | `{"op": "storage_get", "key"}` | the value, or `null` |
 | `{"op": "storage_set", "key", "value"}` | `null` |
+| `{"op": "storage_swap", "key", "old", "new"}` | `{"swapped", "current"}` |
 | `{"op": "storage_delete", "key"}` | `null` |
-| `{"op": "now"}` | milliseconds since the Unix epoch |
-| `{"op": "log", "message"}` | `null` |
 
 `headers` and `body` of a fetch are optional. A storage key is 1 to 256 bytes and its value is text; the
-Rust SDK keeps JSON in it.
+Rust SDK keeps JSON in it. `storage_swap` sets `new` only if the key holds `old`, where `null` means
+nothing, and otherwise answers what it holds.
 
-A request the host refuses is an `error` the plugin can handle. A request that is not valid, or a call
-over a limit, ends the call.
+A request the host refuses is an `error` the plugin can handle. An output that is not valid, waiting with
+no request open, or going over a limit ends the call.
 
 ## Versions
 
-Built plugins keep working as the interface grows. `plugin_v1` only gains requests and optional
-fields. Any other change is a new import module, `plugin_v2`.
+Built plugins keep working as the interface grows. `plugin_step_v1` only gains events, requests and
+optional fields. Any other change is a new export, `plugin_step_v2`.

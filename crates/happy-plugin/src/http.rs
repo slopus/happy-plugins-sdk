@@ -3,7 +3,7 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::protocol::{FetchRequest, FetchResponse, HostCall};
+use crate::protocol::{FetchRequest, FetchResponse, Operation};
 use crate::{Error, Result, rt};
 
 #[must_use = "a request does nothing until `send`"]
@@ -43,8 +43,8 @@ impl Request {
     }
 
     /// Any status is a response, `404` and `500` included.
-    pub fn send(self) -> Result<Response> {
-        rt::host(&HostCall::Fetch(self.0)).map(Response)
+    pub async fn send(self) -> Result<Response> {
+        rt::host(Operation::Fetch(self.0)).await.map(Response)
     }
 }
 

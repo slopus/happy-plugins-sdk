@@ -28,7 +28,7 @@ git clone https://github.com/slopus/happy-plugins-sdk
 cd happy-plugins-sdk/examples/hello
 happy-plugin build
 happy-plugin run . hello '{"name": "Ada"}'
-happy-plugin run . github_repo '{"repository": "rust-lang/rust"}'
+happy-plugin run . github_repos '{"repositories": ["rust-lang/rust", "wasmi-labs/wasmi"]}'
 ```
 
 ## Write one
@@ -45,9 +45,8 @@ struct Hello {
     name: String,
 }
 
-fn hello(input: Hello) -> Result<String> {
-    let times = storage::get::<u32>("times")?.unwrap_or(0) + 1;
-    storage::set("times", &times)?;
+async fn hello(input: Hello) -> Result<String> {
+    let times = storage::update("times", |t: Option<u32>| t.unwrap_or(0) + 1).await?;
     Ok(format!("Hello, {}! I have said this {times} times.", input.name))
 }
 
@@ -56,13 +55,16 @@ happy_plugin::tools! { "hello" => hello }
 
 | | |
 | --- | --- |
-| `http::get(url).send()?` | HTTPS to a host in the manifest's `hosts`. Redirects are not followed. |
-| `secret("NAME")?` | A secret in the manifest's `secrets`. |
+| `http::get(url).send().await?` | HTTPS to a host in the manifest's `hosts`. Redirects are not followed. |
+| `secret("NAME").await?` | A secret in the manifest's `secrets`. |
 | `storage::get`, `set`, `delete` | JSON values that outlive a call. |
-| `now_ms()?`, `log("…")` | The time, and the plugin's log. |
+| `storage::update` | Changes a value without losing changes made at the same time. |
+| `join_all`, `try_join_all` | Do several things at once. |
+| `now_ms()`, `log("…")` | The time, and the plugin's log. |
 
 Every call starts a fresh instance, so nothing in memory lasts from one call to the next. There are
 no threads, files or sockets, so crates that need them, such as `tokio` and `reqwest`, do not work.
+Those that only compute or combine futures, such as `futures`, do.
 
 `happy-plugin run` reads secret `NAME` from the environment variable `PLUGIN_SECRET_NAME`.
 
@@ -84,19 +86,24 @@ use happy_plugin_runner::{Bundle, Limits, Plugin};
 
 let bundle = Bundle::open("path/to/dist".as_ref())?;
 let plugin = Plugin::new(&bundle, Limits::default())?;
-let result = plugin.call("hello", serde_json::json!({ "name": "Ada" }), host)?;
+let result = plugin.call("hello", serde_json::json!({ "name": "Ada" }), &host).await?;
 ```
 
 `host` is your implementation of the [`Host`](crates/happy-plugin-runner/src/sandbox.rs) trait: how
-to fetch, and where secrets and storage live. A call blocks its thread until it ends.
+to fetch, and where secrets and storage live. It runs on [Tokio](https://tokio.rs).
+
+Run as many calls at once as you have memory for. A call that waits holds no thread, only its
+instance's memory: about 250 KiB for the example. One that computes lets others run about every
+millisecond.
 
 The sandbox is the [wasmi](https://github.com/wasmi-labs/wasmi) interpreter. It limits each call's
-memory, CPU, time, message sizes and number of host calls. Some things are left to your app:
+memory, CPU, time, message sizes and requests. Some things are left to your app:
 
 - Check a tool's input against its schema, if you need more than the plugin's own checks.
 - Refuse requests to hosts that resolve to private addresses. The included `DevHost` does not, and is
   only for trying plugins on your own computer.
-- Limit how much a plugin stores, and how many calls run at once.
+- Limit how much a plugin stores, and how many calls run at once: by default one call may use up to
+  64 MiB, and have 32 requests open.
 
 A plugin in another language needs only to follow [the interface](docs/abi.md).
 

@@ -21,13 +21,18 @@
       }
     },
     {
-      "name": "github_repo",
-      "description": "The description and stars of a public GitHub repository.",
+      "name": "github_repos",
+      "description": "The descriptions and stars of public GitHub repositories.",
       "effect": "read",
       "parameters": {
         "type": "object",
-        "properties": { "repository": { "type": "string", "description": "`owner/name`" } },
-        "required": ["repository"]
+        "properties": {
+          "repositories": {
+            "type": "array",
+            "items": { "type": "string", "description": "`owner/name`" }
+          }
+        },
+        "required": ["repositories"]
       }
     }
   ]

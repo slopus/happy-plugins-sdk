@@ -1,32 +1,57 @@
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
+use futures_util::future::{AbortHandle, abortable};
+use futures_util::stream::FuturesUnordered;
 use happy_plugin::protocol::{
-    FetchRequest, FetchResponse, HostCall, IMPORT_MODULE, PluginCall, Reply,
+    Event, EventKind, FetchRequest, FetchResponse, Operation, Output, Reply, Request, Swap,
 };
 use serde_json::{Value, json};
 use wasmi::errors::HostError;
 use wasmi::{
-    Caller, Config, Engine, Error, Extern, Instance, Linker, Memory, Module, Store, StoreLimits,
-    StoreLimitsBuilder, TrapCode, TypedFunc,
+    CompilationMode, Config, Engine, Error, Extern, Linker, Memory, Module, Store, StoreLimits,
+    StoreLimitsBuilder, TrapCode, TypedFunc, TypedResumableCall, WasmParams, WasmResults,
 };
 
 use crate::{Bundle, Manifest};
 
+/// How much CPU a call uses before it lets others on its thread run: about a millisecond.
+const FUEL_SLICE: u64 = 1_000_000;
+
 /// What a plugin reaches outside its sandbox. The sandbox asks only for what the manifest allows;
 /// an error's text is shown to the plugin.
-pub trait Host {
+///
+/// One call may ask for several things at once. A future is dropped when its answer is no longer
+/// wanted. Write each method as an `async fn` that does not block its thread.
+pub trait Host: Sync {
     /// Sends `request`, whose URL is HTTPS on a host the manifest lists. Follow no redirect, or a
     /// listed host could lead to any other. To run plugins you do not trust, also refuse hosts
-    /// that resolve to private addresses.
-    fn fetch(&mut self, request: FetchRequest, timeout: Duration) -> Result<FetchResponse, String>;
+    /// that resolve to private addresses. Read no more of a body than you mean to hold in memory.
+    fn fetch(
+        &self,
+        request: FetchRequest,
+    ) -> impl Future<Output = Result<FetchResponse, String>> + Send;
     /// A secret the manifest declares; `None` when it is not set.
-    fn secret(&mut self, name: &str) -> Result<Option<String>, String>;
-    fn storage_get(&mut self, key: &str) -> Result<Option<String>, String>;
-    fn storage_set(&mut self, key: &str, value: String) -> Result<(), String>;
-    fn storage_delete(&mut self, key: &str) -> Result<(), String>;
-    fn log(&mut self, message: &str);
+    fn secret(&self, name: &str) -> impl Future<Output = Result<Option<String>, String>> + Send;
+    fn storage_get(&self, key: &str)
+    -> impl Future<Output = Result<Option<String>, String>> + Send;
+    fn storage_set(
+        &self,
+        key: &str,
+        value: String,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    /// Sets `key` to `new` only if it holds `old` (`None`: nothing), as one atomic step.
+    fn storage_swap(
+        &self,
+        key: &str,
+        old: Option<String>,
+        new: String,
+    ) -> impl Future<Output = Result<Swap, String>> + Send;
+    fn storage_delete(&self, key: &str) -> impl Future<Output = Result<(), String>> + Send;
+    fn log(&self, message: &str);
 }
 
 /// What one call may use.
@@ -35,10 +60,12 @@ pub struct Limits {
     pub memory_bytes: usize,
     /// CPU, in the engine's units: about one for each instruction.
     pub fuel: u64,
-    pub host_calls: u32,
+    /// Requests to the host and log lines, in all.
+    pub requests: usize,
+    /// Requests running at once. More wait their turn.
+    pub concurrent_requests: usize,
     /// The largest JSON message either way.
     pub message_bytes: usize,
-    /// Checked at each host call; `fuel` bounds the time between them.
     pub time: Duration,
 }
 
@@ -47,7 +74,8 @@ impl Default for Limits {
         Self {
             memory_bytes: 64 * 1024 * 1024,
             fuel: 1_000_000_000,
-            host_calls: 100,
+            requests: 1000,
+            concurrent_requests: 32,
             message_bytes: 1024 * 1024,
             time: Duration::from_secs(60),
         }
@@ -76,7 +104,7 @@ impl std::fmt::Display for CallError {
 
 impl std::error::Error for CallError {}
 
-/// Why the sandbox stops a call from inside a host function.
+/// Why the sandbox stops a call.
 #[derive(Debug)]
 struct Stop(&'static str);
 
@@ -106,6 +134,7 @@ impl Plugin {
         let mut config = Config::default();
         config
             .consume_fuel(true)
+            .compilation_mode(CompilationMode::Eager)
             .allow_start_fn(false)
             .wasm_multi_memory(false)
             .wasm_memory64(false)
@@ -114,221 +143,247 @@ impl Plugin {
             .wasm_tail_call(false);
         let module = Module::new(&Engine::new(&config), &bundle.wasm)
             .context("plugin.wasm is not a module the sandbox runs")?;
-        let plugin = Self {
+        Instance::new(&module, &limits).context("plugin.wasm does not fit the plugin interface")?;
+        Ok(Self {
             manifest: Arc::new(bundle.manifest.clone()),
             module,
             limits,
-        };
-        plugin
-            .start(NoHost)
-            .context("plugin.wasm does not fit the plugin interface")?;
-        Ok(plugin)
+        })
     }
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
 
-    /// Runs `tool` with `input` in a new instance, which is gone when this returns.
-    pub fn call<H: Host + 'static>(
+    /// Runs `tool` with `input` in a new instance, which is gone when this ends. Any number of
+    /// calls may run at once, on Tokio with its timer enabled. While a call waits for the host it
+    /// holds memory but no thread, and one that computes lets others run between. Dropping the
+    /// future ends the call.
+    pub async fn call<H: Host>(
         &self,
         tool: &str,
         input: Value,
-        host: H,
+        host: &H,
     ) -> Result<Value, CallError> {
         if !self.manifest.tools.iter().any(|t| t.name == tool) {
             return Err(CallError::UnknownTool);
         }
         let name = tool.to_owned();
-        match self.exchange(&PluginCall::Tool { name, input }, host) {
-            Ok(Reply::Ok(value)) => Ok(value),
-            Ok(Reply::Error(why)) => Err(CallError::Failed(why)),
-            Err(error) => Err(CallError::Stopped(explain(&error))),
+        let run = self.drive(EventKind::Tool { name, input }, host);
+        match tokio::time::timeout(self.limits.time, run).await {
+            Ok(Ok(Reply::Ok(value))) => Ok(value),
+            Ok(Ok(Reply::Error(why))) => Err(CallError::Failed(why)),
+            Ok(Err(error)) => Err(CallError::Stopped(explain(&error))),
+            Err(_) => Err(CallError::Stopped("it ran out of time".into())),
         }
     }
 
-    fn exchange<H: Host + 'static>(&self, call: &PluginCall, host: H) -> Result<Reply, Error> {
-        let call = serde_json::to_vec(call).expect("a call is JSON");
-        if call.len() > self.limits.message_bytes {
-            return stop("its input is too large");
+    async fn drive<H: Host>(&self, mut event: EventKind, host: &H) -> Result<Reply, Error> {
+        let limits = &self.limits;
+        let mut instance = Instance::new(&self.module, limits)?;
+        let mut asked = 0;
+        let mut last_id = 0;
+        let mut queued: VecDeque<Request> = VecDeque::new();
+        let mut running = FuturesUnordered::new();
+        let mut aborts: HashMap<u32, AbortHandle> = HashMap::new();
+        loop {
+            let output = instance.step(event, limits).await?;
+            asked += output.requests.len() + output.logs.len();
+            if asked > limits.requests {
+                return stop("it asked the host for too much");
+            }
+            for message in &output.logs {
+                host.log(message);
+            }
+            if let Some(result) = output.result {
+                return Ok(result);
+            }
+            for request in output.requests {
+                if request.id <= last_id {
+                    return stop("it used a request's number twice");
+                }
+                last_id = request.id;
+                queued.push_back(request);
+            }
+            for id in output.cancel {
+                queued.retain(|r| r.id != id);
+                if let Some(abort) = aborts.remove(&id) {
+                    abort.abort();
+                }
+            }
+            event = loop {
+                while aborts.len() < limits.concurrent_requests
+                    && let Some(Request { id, operation }) = queued.pop_front()
+                {
+                    let (answer, abort) = abortable(answer(&self.manifest, operation, host));
+                    aborts.insert(id, abort);
+                    running.push(async move { (id, answer.await) });
+                }
+                match running.next().await {
+                    Some((id, Ok(reply))) => {
+                        aborts.remove(&id);
+                        break EventKind::Reply { id, reply };
+                    }
+                    Some((_, Err(_aborted))) => {}
+                    None => return stop("it waits for nothing"),
+                }
+            };
         }
-        let (mut store, guest) = self.start(host)?;
-        let ptr = guest.alloc.call(&mut store, call.len() as u32)?;
-        guest.memory.write(&mut store, ptr as usize, &call)?;
-        let packed = guest.call.call(&mut store, (ptr, call.len() as u32))?;
-        let len = packed as u32 as usize;
-        if len > self.limits.message_bytes {
-            return stop("its result is too large");
-        }
-        match read(guest.memory.data(&store), (packed >> 32) as usize, len) {
-            Some(reply) => Ok(reply),
-            None => stop("its result is not a valid reply"),
-        }
-    }
-
-    fn start<H: Host + 'static>(&self, host: H) -> Result<(Store<State<H>>, Guest), Error> {
-        let engine = self.module.engine();
-        let state = State {
-            host,
-            manifest: self.manifest.clone(),
-            limits: self.limits,
-            memory: StoreLimitsBuilder::new()
-                .instances(1)
-                .memories(1)
-                .memory_size(self.limits.memory_bytes)
-                .tables(1)
-                .table_elements(100_000)
-                .build(),
-            guest: None,
-            started: Instant::now(),
-            host_calls: 0,
-            in_host_call: false,
-        };
-        let mut store = Store::new(engine, state);
-        store.limiter(|state| &mut state.memory);
-        store.set_fuel(self.limits.fuel)?;
-        let mut linker = Linker::new(engine);
-        linker.func_wrap(IMPORT_MODULE, "call", host_call::<H>)?;
-        let instance = linker.instantiate_and_start(&mut store, &self.module)?;
-        let guest = Guest::of(&instance, &store)?;
-        store.data_mut().guest = Some(guest.clone());
-        Ok((store, guest))
     }
 }
 
-/// What a plugin's module exports.
-#[derive(Clone)]
-struct Guest {
+/// One call's own copy of the plugin.
+struct Instance {
+    store: Store<StoreLimits>,
     memory: Memory,
     alloc: TypedFunc<u32, u32>,
-    call: TypedFunc<(u32, u32), u64>,
+    step: TypedFunc<(u32, u32), u64>,
+    /// What the call has left.
+    fuel: u64,
 }
 
-impl Guest {
-    fn of<H: 'static>(instance: &Instance, store: &Store<State<H>>) -> Result<Self, Error> {
-        let memory = instance.get_export(store, "memory");
+impl Instance {
+    fn new(module: &Module, limits: &Limits) -> Result<Self, Error> {
+        let engine = module.engine();
+        let bounds = StoreLimitsBuilder::new()
+            .instances(1)
+            .memories(1)
+            .memory_size(limits.memory_bytes)
+            .tables(1)
+            .table_elements(100_000)
+            .build();
+        let mut store = Store::new(engine, bounds);
+        store.limiter(|bounds| bounds);
+        store.set_fuel(limits.fuel)?;
+        // An empty linker: a plugin imports nothing.
+        let instance = Linker::new(engine).instantiate_and_start(&mut store, module)?;
+        let memory = instance.get_export(&store, "memory");
         let Some(memory) = memory.and_then(Extern::into_memory) else {
             return stop("it exports no memory");
         };
         Ok(Self {
             memory,
-            alloc: instance.get_typed_func(store, "plugin_alloc")?,
-            call: instance.get_typed_func(store, "plugin_call")?,
+            alloc: instance.get_typed_func(&store, "plugin_alloc")?,
+            step: instance.get_typed_func(&store, "plugin_step_v1")?,
+            fuel: store.get_fuel()?,
+            store,
         })
     }
+
+    async fn step(&mut self, kind: EventKind, limits: &Limits) -> Result<Output, Error> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.unwrap_or_default().as_millis() as u64;
+        let id = match kind {
+            EventKind::Tool { .. } => None,
+            EventKind::Reply { id, .. } => Some(id),
+        };
+        let mut event = to_json(&Event { now, kind });
+        if event.len() > limits.message_bytes {
+            let Some(id) = id else {
+                return stop("its input is too large");
+            };
+            let reply = Reply::Error("The answer is too large.".into());
+            let kind = EventKind::Reply { id, reply };
+            event = to_json(&Event { now, kind });
+        }
+        let len = event.len() as u32;
+        let ptr = self.run(self.alloc, len).await?;
+        self.memory.write(&mut self.store, ptr as usize, &event)?;
+        drop(event);
+        let packed = self.run(self.step, (ptr, len)).await?;
+        let (start, len) = ((packed >> 32) as usize, packed as u32 as usize);
+        if len > limits.message_bytes {
+            return stop("its output is too large");
+        }
+        let output = self.memory.data(&self.store).get(start..start + len);
+        match output.map(serde_json::from_slice) {
+            Some(Ok(output)) => Ok(output),
+            _ => stop("its output is not valid"),
+        }
+    }
+
+    /// Calls `func`, letting other tasks run after each [`FUEL_SLICE`].
+    async fn run<P, R>(&mut self, func: TypedFunc<P, R>, params: P) -> Result<R, Error>
+    where
+        P: WasmParams,
+        R: WasmResults,
+    {
+        let mut granted = self.grant(0)?;
+        let mut call = func.call_resumable(&mut self.store, params);
+        loop {
+            self.fuel -= granted - self.store.get_fuel()?;
+            match call? {
+                TypedResumableCall::Finished(result) => return Ok(result),
+                TypedResumableCall::OutOfFuel(paused) => {
+                    tokio::task::yield_now().await;
+                    granted = self.grant(paused.required_fuel())?;
+                    call = paused.resume(&mut self.store);
+                }
+                TypedResumableCall::HostTrap(_) => return stop("it called the host"),
+            }
+        }
+    }
+
+    fn grant(&mut self, required: u64) -> Result<u64, Error> {
+        let granted = FUEL_SLICE.max(required).min(self.fuel);
+        if granted == 0 || granted < required {
+            return Err(TrapCode::OutOfFuel.into());
+        }
+        self.store.set_fuel(granted)?;
+        Ok(granted)
+    }
 }
 
-struct State<H> {
-    host: H,
-    manifest: Arc<Manifest>,
-    limits: Limits,
-    memory: StoreLimits,
-    guest: Option<Guest>,
-    started: Instant,
-    host_calls: u32,
-    in_host_call: bool,
-}
-
-/// The one function a plugin imports. A request the host refuses is an error the plugin reads;
-/// one that breaks the protocol or a limit stops the call.
-fn host_call<H: Host + 'static>(
-    mut caller: Caller<'_, State<H>>,
-    ptr: u32,
-    len: u32,
-) -> Result<u64, Error> {
-    let state = caller.data_mut();
-    let limits = state.limits;
-    // `plugin_alloc` runs below and is the plugin's own code. Were it to call back in here, each
-    // round would go deeper into this thread's stack.
-    if std::mem::replace(&mut state.in_host_call, true) {
-        return stop("it called the host while the host was calling it");
-    }
-    state.host_calls += 1;
-    if state.host_calls > limits.host_calls {
-        return stop("it called the host too many times");
-    }
-    if len as usize > limits.message_bytes {
-        return stop("it sent the host too large a request");
-    }
-    let Some(guest) = state.guest.clone() else {
-        return stop("it called the host before it started");
-    };
-    let Some(request) = read(guest.memory.data(&caller), ptr as usize, len as usize) else {
-        return stop("it sent the host a request that is not valid");
-    };
-    let Some(left) = limits.time.checked_sub(caller.data().started.elapsed()) else {
-        return stop("it ran out of time");
-    };
-    let reply = match caller.data_mut().answer(request, left) {
-        Ok(value) => Reply::Ok(value),
-        Err(why) => Reply::Error(why),
-    };
-    let mut reply = serde_json::to_vec(&reply).expect("a reply is JSON");
-    if reply.len() > limits.message_bytes {
-        let why = Reply::Error("The answer is too large.".into());
-        reply = serde_json::to_vec(&why).expect("a reply is JSON");
-    }
-    let ptr = guest.alloc.call(&mut caller, reply.len() as u32)?;
-    guest.memory.write(&mut caller, ptr as usize, &reply)?;
-    caller.data_mut().in_host_call = false;
-    Ok(u64::from(ptr) << 32 | reply.len() as u64)
-}
-
-impl<H: Host> State<H> {
-    fn answer(&mut self, call: HostCall, left: Duration) -> Result<Value, String> {
-        match call {
-            HostCall::Fetch(mut request) => {
-                request.url = self.allowed_url(&request.url)?;
-                let host = |(name, _): &(String, String)| name.eq_ignore_ascii_case("host");
-                if request.headers.iter().any(host) {
+/// Does what the plugin asks, if the manifest allows it. A refusal is an error the plugin reads.
+async fn answer<H: Host>(manifest: &Manifest, operation: Operation, host: &H) -> Reply {
+    let answer = async {
+        match operation {
+            Operation::Fetch(mut request) => {
+                request.url = allowed_url(manifest, &request.url)?;
+                let host_header = |(name, _): &(String, String)| name.eq_ignore_ascii_case("host");
+                if request.headers.iter().any(host_header) {
                     return Err("A plugin may not set the `Host` header.".into());
                 }
-                Ok(json!(self.host.fetch(request, left)?))
+                Ok(json!(host.fetch(request).await?))
             }
-            HostCall::Secret { name } => {
-                if !self.manifest.secrets.iter().any(|s| s.name == name) {
+            Operation::Secret { name } => {
+                if !manifest.secrets.iter().any(|s| s.name == name) {
                     return Err(format!("The manifest declares no secret `{name}`."));
                 }
-                (self.host.secret(&name)?)
+                (host.secret(&name).await?)
                     .map(Value::String)
                     .ok_or_else(|| format!("The secret `{name}` is not set."))
             }
-            HostCall::StorageGet { key } => Ok(json!(self.host.storage_get(checked_key(&key)?)?)),
-            HostCall::StorageSet { key, value } => {
-                self.host.storage_set(checked_key(&key)?, value)?;
-                Ok(Value::Null)
+            Operation::StorageGet { key } => Ok(json!(host.storage_get(checked_key(&key)?).await?)),
+            Operation::StorageSet { key, value } => {
+                Ok(json!(host.storage_set(checked_key(&key)?, value).await?))
             }
-            HostCall::StorageDelete { key } => {
-                self.host.storage_delete(checked_key(&key)?)?;
-                Ok(Value::Null)
-            }
-            HostCall::Now => {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH);
-                Ok(json!(now.unwrap_or_default().as_millis() as u64))
-            }
-            HostCall::Log { message } => {
-                self.host.log(&message);
-                Ok(Value::Null)
+            Operation::StorageSwap { key, old, new } => Ok(json!(
+                host.storage_swap(checked_key(&key)?, old, new).await?
+            )),
+            Operation::StorageDelete { key } => {
+                Ok(json!(host.storage_delete(checked_key(&key)?).await?))
             }
         }
-    }
+    };
+    answer.await.map_or_else(Reply::Error, Reply::Ok)
+}
 
-    /// The URL as parsed here, so the host sends to exactly what was checked.
-    fn allowed_url(&self, url: &str) -> Result<String, String> {
-        let url = url::Url::parse(url).map_err(|e| format!("The URL is not valid: {e}."))?;
-        let plain = url.scheme() == "https"
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none();
-        if !plain {
-            return Err("Only plain https:// URLs, without a port or a password.".into());
-        }
-        let host = url.host_str().unwrap_or_default();
-        if !self.manifest.hosts.iter().any(|h| h == host) {
-            return Err(format!("The manifest does not list the host `{host}`."));
-        }
-        Ok(url.into())
+/// The URL as parsed here, so the host sends to exactly what was checked.
+fn allowed_url(manifest: &Manifest, url: &str) -> Result<String, String> {
+    let url = url::Url::parse(url).map_err(|e| format!("The URL is not valid: {e}."))?;
+    let plain = url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none();
+    if !plain {
+        return Err("Only plain https:// URLs, without a port or a password.".into());
     }
+    let host = url.host_str().unwrap_or_default();
+    if !manifest.hosts.iter().any(|h| h == host) {
+        return Err(format!("The manifest does not list the host `{host}`."));
+    }
+    Ok(url.into())
 }
 
 fn checked_key(key: &str) -> Result<&str, String> {
@@ -339,9 +394,8 @@ fn checked_key(key: &str) -> Result<&str, String> {
     }
 }
 
-/// The JSON message at `start` in the plugin's memory; `None` when it is outside or not valid.
-fn read<T: serde::de::DeserializeOwned>(memory: &[u8], start: usize, len: usize) -> Option<T> {
-    serde_json::from_slice(memory.get(start..start.checked_add(len)?)?).ok()
+fn to_json(event: &Event) -> Vec<u8> {
+    serde_json::to_vec(event).expect("an event is JSON")
 }
 
 fn explain(error: &Error) -> String {
@@ -353,24 +407,79 @@ fn explain(error: &Error) -> String {
     }
 }
 
-/// The host of the instance [`Plugin::new`] makes to check a module, which runs nothing.
-struct NoHost;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Host for NoHost {
-    fn fetch(&mut self, _: FetchRequest, _: Duration) -> Result<FetchResponse, String> {
-        Err(String::new())
+    struct Yes;
+
+    impl Host for Yes {
+        async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, String> {
+            Ok(FetchResponse {
+                status: 200,
+                headers: vec![],
+                body: request.url,
+            })
+        }
+        async fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        async fn storage_get(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        async fn storage_set(&self, _: &str, _: String) -> Result<(), String> {
+            Ok(())
+        }
+        async fn storage_swap(
+            &self,
+            _: &str,
+            _: Option<String>,
+            _: String,
+        ) -> Result<Swap, String> {
+            Err("no".into())
+        }
+        async fn storage_delete(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn log(&self, _: &str) {}
     }
-    fn secret(&mut self, _: &str) -> Result<Option<String>, String> {
-        Err(String::new())
+
+    async fn ask(operation: Value) -> Result<Value, String> {
+        let manifest = include_str!("../../../examples/hello/plugin.json");
+        let manifest = serde_json::from_str(manifest).unwrap();
+        let operation = serde_json::from_value(operation).unwrap();
+        match answer(&manifest, operation, &Yes).await {
+            Reply::Ok(value) => Ok(value),
+            Reply::Error(why) => Err(why),
+        }
     }
-    fn storage_get(&mut self, _: &str) -> Result<Option<String>, String> {
-        Err(String::new())
+
+    #[tokio::test]
+    async fn reaches_only_what_the_manifest_allows() {
+        let fetch = |url: &str| json!({"op": "fetch", "method": "GET", "url": url});
+        assert!(ask(fetch("https://api.github.com/x")).await.is_ok());
+        for url in [
+            "http://api.github.com/",
+            "https://api.github.com:8443/",
+            "https://api.github.com@evil.example/",
+            "https://api.github.com.evil.example/",
+            "https://evil.example/?https://api.github.com/",
+            "https://127.0.0.1/",
+            "file:///etc/passwd",
+        ] {
+            assert!(ask(fetch(url)).await.is_err(), "{url} was allowed");
+        }
+        let mut spoofed = fetch("https://api.github.com/");
+        spoofed["headers"] = json!([["HOST", "evil.example"]]);
+        assert!(ask(spoofed).await.is_err());
+        let secret = |name: &str| ask(json!({"op": "secret", "name": name}));
+        assert!(secret("OTHER").await.unwrap_err().contains("declares no"));
+        assert!(
+            secret("GITHUB_TOKEN")
+                .await
+                .unwrap_err()
+                .contains("not set")
+        );
+        assert!(ask(json!({"op": "storage_get", "key": ""})).await.is_err());
     }
-    fn storage_set(&mut self, _: &str, _: String) -> Result<(), String> {
-        Err(String::new())
-    }
-    fn storage_delete(&mut self, _: &str) -> Result<(), String> {
-        Err(String::new())
-    }
-    fn log(&mut self, _: &str) {}
 }

@@ -5,6 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 use happy_plugin_runner::{Bundle, DevHost, Limits, Plugin};
 use serde_json::Value;
 
+/// Each call has its own stack, so Rust's default of 1 MiB would be most of a plugin's memory.
+const STACK: &str = "target.wasm32-unknown-unknown.rustflags=['-Clink-arg=-zstack-size=131072']";
+
 const USAGE: &str = "\
 Build and run plugins.
 
@@ -74,6 +77,7 @@ fn build(dir: &Path) -> Result<()> {
 fn compile(dir: &Path) -> Result<PathBuf> {
     let output = Command::new("cargo")
         .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
+        .args(["--config", STACK])
         .args(["--message-format", "json-render-diagnostics"])
         .current_dir(dir)
         .stderr(Stdio::inherit())
@@ -106,8 +110,11 @@ fn check(dir: &Path) -> Result<()> {
 fn run(dir: &Path, tool: &str, input: &str) -> Result<()> {
     let input = serde_json::from_str(input).context("the input is not JSON")?;
     let (_, plugin) = open(dir)?;
-    let host = DevHost::new(dir.join(".plugin-storage.json"));
-    let result = plugin.call(tool, input, host)?;
+    let host = DevHost::new(dir.join(".plugin-storage.json"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(plugin.call(tool, input, &host))?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }

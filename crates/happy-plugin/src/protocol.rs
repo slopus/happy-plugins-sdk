@@ -1,25 +1,56 @@
 //! What crosses the sandbox's border, as JSON. Described in `docs/abi.md`.
 //!
-//! Built plugins keep speaking the version they were built with. Within `plugin_v1` only add:
-//! new calls and new optional fields. Anything else is a new import module, `plugin_v2`.
+//! Built plugins keep speaking the version they were built with. Within `plugin_step_v1` only
+//! add: new events, operations and optional fields. Anything else is a new export.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The module a plugin imports its one host function, `call`, from.
-pub const IMPORT_MODULE: &str = "plugin_v1";
-
-/// What the host asks of the plugin.
+/// What the host gives the plugin, one at a time.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum PluginCall {
-    Tool { name: String, input: Value },
+pub struct Event {
+    /// Milliseconds since the Unix epoch.
+    pub now: u64,
+    #[serde(flatten)]
+    pub kind: EventKind,
 }
 
-/// What the plugin asks of the host.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventKind {
+    /// The first event: run this tool.
+    Tool { name: String, input: Value },
+    /// The answer to one of the plugin's requests.
+    Reply { id: u32, reply: Reply },
+}
+
+/// What the plugin returns for each event.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Output {
+    /// For the host to run, all at once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<Request>,
+    /// Requests whose answer is no longer wanted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancel: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<String>,
+    /// The tool's result, which ends the call. Without one the plugin waits for a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Reply>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Request {
+    /// The plugin's own number for it, higher than any before.
+    pub id: u32,
+    #[serde(flatten)]
+    pub operation: Operation,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-pub enum HostCall {
+pub enum Operation {
     Fetch(FetchRequest),
     Secret {
         name: String,
@@ -27,21 +58,22 @@ pub enum HostCall {
     StorageGet {
         key: String,
     },
-    /// `value` is JSON, as text.
     StorageSet {
         key: String,
         value: String,
     },
+    /// Sets `key` to `new` only while it holds `old`.
+    StorageSwap {
+        key: String,
+        old: Option<String>,
+        new: String,
+    },
     StorageDelete {
         key: String,
     },
-    Now,
-    Log {
-        message: String,
-    },
 }
 
-/// The answer to either: `{"ok": …}` or `{"error": "…"}`.
+/// `{"ok": …}` or `{"error": "…"}`.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reply {
@@ -65,4 +97,12 @@ pub struct FetchResponse {
     /// Names are lowercase.
     pub headers: Vec<(String, String)>,
     pub body: String,
+}
+
+/// How a [`Operation::StorageSwap`] went.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Swap {
+    pub swapped: bool,
+    /// What the key holds, when it was not `old`.
+    pub current: Option<String>,
 }

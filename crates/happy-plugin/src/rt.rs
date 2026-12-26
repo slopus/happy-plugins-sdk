@@ -1,19 +1,120 @@
 //! What `tools!` expands to. Not for plugins to call.
 //!
-//! A buffer crosses the border as its address and length, and whoever receives it frees it.
+//! The host drives the plugin: it gives one [`Event`], the plugin runs until it can only wait, and
+//! returns its new requests. Between events no code of the plugin is on any stack, so a waiting
+//! call costs the host only the plugin's memory.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::task::{Context, Poll, Wake, Waker};
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-#[cfg(target_arch = "wasm32")]
-use crate::protocol::HostCall;
-use crate::protocol::{PluginCall, Reply};
+use crate::protocol::{Event, EventKind, Operation, Output, Reply, Request};
 use crate::{Error, Result};
 
-#[cfg(target_arch = "wasm32")]
-#[link(wasm_import_module = "plugin_v1")]
-unsafe extern "C" {
-    fn call(ptr: *const u8, len: u32) -> u64;
+pub type Task = Pin<Box<dyn Future<Output = Result<Value>>>>;
+
+enum Waiting {
+    Sent(Option<Waker>),
+    Answered(Reply),
+}
+
+#[derive(Default)]
+struct Runtime {
+    now: u64,
+    last_id: u32,
+    waiting: BTreeMap<u32, Waiting>,
+    output: Output,
+    /// The last output as the host reads it, which must stay until the next event.
+    sent: Vec<u8>,
+}
+
+thread_local! {
+    static RUNTIME: RefCell<Runtime> = RefCell::default();
+    static TASK: RefCell<Option<Task>> = const { RefCell::new(None) };
+}
+
+fn runtime<T>(with: impl FnOnce(&mut Runtime) -> T) -> T {
+    RUNTIME.with_borrow_mut(with)
+}
+
+pub fn now() -> u64 {
+    runtime(|rt| rt.now)
+}
+
+pub fn log(message: String) {
+    runtime(|rt| rt.output.logs.push(message));
+}
+
+/// Asks the host. Sent when first polled; dropped before the answer, it is canceled.
+pub async fn host<T: DeserializeOwned>(operation: Operation) -> Result<T> {
+    let id = runtime(|rt| {
+        rt.last_id += 1;
+        let id = rt.last_id;
+        rt.output.requests.push(Request { id, operation });
+        rt.waiting.insert(id, Waiting::Sent(None));
+        id
+    });
+    match (Answer { id }).await {
+        Reply::Ok(value) => Ok(serde_json::from_value(value)?),
+        Reply::Error(message) => Err(Error::new(message)),
+    }
+}
+
+struct Answer {
+    id: u32,
+}
+
+impl Future for Answer {
+    type Output = Reply;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Reply> {
+        runtime(|rt| match rt.waiting.remove(&self.id) {
+            Some(Waiting::Answered(reply)) => Poll::Ready(reply),
+            _ => {
+                let waker = Some(cx.waker().clone());
+                rt.waiting.insert(self.id, Waiting::Sent(waker));
+                Poll::Pending
+            }
+        })
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        runtime(|rt| {
+            if let Some(Waiting::Sent(_)) = rt.waiting.remove(&self.id) {
+                let unsent = rt.output.requests.iter().position(|r| r.id == self.id);
+                match unsent {
+                    Some(at) => drop(rt.output.requests.remove(at)),
+                    None => rt.output.cancel.push(self.id),
+                }
+            }
+        });
+    }
+}
+
+pub fn run<I, O, F>(tool: impl FnOnce(I) -> F + 'static, input: Value) -> Task
+where
+    I: DeserializeOwned,
+    O: Serialize,
+    F: Future<Output = Result<O>>,
+{
+    Box::pin(async move {
+        let input = serde_json::from_value(input)
+            .map_err(|e| Error::new(format!("The input is not valid: {e}.")))?;
+        Ok(serde_json::to_value(tool(input).await?)?)
+    })
+}
+
+pub fn unknown(tool: &str) -> Task {
+    let error = Error::new(format!("This plugin has no tool `{tool}`."));
+    Box::pin(async { Err(error) })
 }
 
 pub fn alloc(len: u32) -> *mut u8 {
@@ -27,46 +128,59 @@ pub unsafe fn take(ptr: *mut u8, len: u32) -> Box<[u8]> {
     unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len as usize)) }
 }
 
-fn give(bytes: Vec<u8>) -> u64 {
-    let len = bytes.len() as u64;
-    let ptr = Box::into_raw(bytes.into_boxed_slice()).cast::<u8>() as usize as u64;
-    ptr << 32 | len
+/// Handles one event, and answers where the output is: address and length.
+pub fn step(event: &[u8], tools: impl FnOnce(&str, Value) -> Task) -> u64 {
+    let event: Event = serde_json::from_slice(event).expect("the host sends valid events");
+    runtime(|rt| rt.now = event.now);
+    match event.kind {
+        EventKind::Tool { name, input } => TASK.set(Some(tools(&name, input))),
+        EventKind::Reply { id, reply } => {
+            // Woken outside `runtime`, since a waker may run any code.
+            let waker = runtime(|rt| match rt.waiting.get_mut(&id) {
+                Some(waiting) => match std::mem::replace(waiting, Waiting::Answered(reply)) {
+                    Waiting::Sent(waker) => waker,
+                    Waiting::Answered(_) => None,
+                },
+                // Canceled while the answer was on its way.
+                None => None,
+            });
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+    let result = poll();
+    runtime(|rt| {
+        let output = Output {
+            result,
+            ..std::mem::take(&mut rt.output)
+        };
+        rt.sent = serde_json::to_vec(&output).expect("an output is JSON");
+        (rt.sent.as_ptr() as usize as u64) << 32 | rt.sent.len() as u64
+    })
 }
 
-#[cfg(target_arch = "wasm32")]
-pub fn host<T: DeserializeOwned>(request: &HostCall) -> Result<T> {
-    let request = serde_json::to_vec(request)?;
-    let reply = unsafe {
-        let packed = call(request.as_ptr(), request.len() as u32);
-        take((packed >> 32) as usize as *mut u8, packed as u32)
-    };
-    match serde_json::from_slice(&reply)? {
-        Reply::Ok(value) => Ok(serde_json::from_value(value)?),
-        Reply::Error(message) => Err(Error::new(message)),
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Relaxed);
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn host<T: DeserializeOwned>(_: &crate::protocol::HostCall) -> Result<T> {
-    Err(Error::new("Only a running plugin has a host."))
-}
-
-pub fn run<I: DeserializeOwned, O: Serialize>(
-    tool: impl FnOnce(I) -> Result<O>,
-    input: Value,
-) -> Result<Value> {
-    let input = serde_json::from_value(input)
-        .map_err(|e| Error::new(format!("The input is not valid: {e}.")))?;
-    Ok(serde_json::to_value(tool(input)?)?)
-}
-
-pub fn answer(call: &[u8], tools: impl FnOnce(&str, Value) -> Result<Value>) -> u64 {
-    let result = serde_json::from_slice(call)
-        .map_err(Error::from)
-        .and_then(|PluginCall::Tool { name, input }| tools(&name, input));
-    let reply = match result {
-        Ok(value) => Reply::Ok(value),
-        Err(error) => Reply::Error(error.to_string()),
-    };
-    give(serde_json::to_vec(&reply).expect("a reply is JSON"))
+/// Runs the call until it can only wait, or ends.
+fn poll() -> Option<Reply> {
+    let mut task = TASK.take()?;
+    let woken = Arc::new(Woken(AtomicBool::new(true)));
+    let waker = Waker::from(woken.clone());
+    while woken.0.swap(false, Relaxed) {
+        if let Poll::Ready(result) = task.as_mut().poll(&mut Context::from_waker(&waker)) {
+            return Some(match result {
+                Ok(value) => Reply::Ok(value),
+                Err(error) => Reply::Error(error.to_string()),
+            });
+        }
+    }
+    TASK.set(Some(task));
+    None
 }
