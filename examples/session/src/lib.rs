@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 const API: &str = "https://dummyjson.com/auth";
 const MINUTES: u64 = 30;
 
-/// The manifest's managed secret `SESSION`.
+/// Kept as the plugin's own secret `session`.
 #[derive(Serialize, Deserialize)]
 struct Session {
     tokens: Tokens,
@@ -23,7 +23,7 @@ struct Tokens {
 /// A session good for another minute. However many calls run at once, one signs in.
 async fn session() -> Result<Session> {
     let good = |s: &Session| s.expires_at > now_ms() + 60_000;
-    managed::get_or_renew("SESSION", good, async |old| {
+    managed::get_or_renew("session", good, async |old| {
         let expires_at = now_ms() + MINUTES * 60_000;
         let refreshed = match old {
             Some(old) => refresh(old).await.ok(),

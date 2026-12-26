@@ -81,8 +81,9 @@ pub fn log(message: impl Into<String>) {
     rt::log(message.into());
 }
 
-/// The manifest's `managed_secrets`: those the plugin gets and keeps itself, such as the session or
-/// the OAuth tokens it signed in for. The host keeps them as secrets, apart from [`storage`].
+/// The plugin's own secrets, which it gets and keeps itself, such as the session or the OAuth tokens it signed in
+/// for, each under a name of its choice. The manifest does not list them. The host keeps them as
+/// secrets, apart from [`storage`] and from what a person gave.
 pub mod managed {
     use serde::{Serialize, de::DeserializeOwned};
 

@@ -43,8 +43,8 @@ pub trait Host: Sync {
     ) -> impl Future<Output = Result<FetchResponse, String>> + Send;
     /// One of the manifest's `secrets`, as a person gave it; `None` when it is not set.
     fn secret(&self, name: &str) -> impl Future<Output = Result<Option<String>, String>> + Send;
-    /// One of the manifest's `managed_secrets`, as the plugin set it. Keep these as you keep any
-    /// secret: encrypted, and never shown or logged.
+    /// One of the plugin's own secrets, which it set under a name of its choice. The names are apart from those of
+    /// `secret`. Keep these as you keep any secret: encrypted, and never shown or logged.
     fn managed_get(
         &self,
         name: &str,
@@ -394,21 +394,19 @@ async fn answer<H: Host>(
                     .ok_or_else(|| format!("The secret `{name}` is not set."))
             }
             Operation::ManagedGet { name } => {
-                Ok(json!(host.managed_get(managed(manifest, &name)?).await?))
+                Ok(json!(host.managed_get(checked_key(&name)?).await?))
             }
             Operation::ManagedSet { name, value } => {
                 if value.len() > MAX_MANAGED {
                     return Err(format!("A managed secret is at most {MAX_MANAGED} bytes."));
                 }
-                Ok(json!(
-                    host.managed_set(managed(manifest, &name)?, value).await?
-                ))
+                Ok(json!(host.managed_set(checked_key(&name)?, value).await?))
             }
             Operation::ManagedDelete { name } => {
-                Ok(json!(host.managed_delete(managed(manifest, &name)?).await?))
+                Ok(json!(host.managed_delete(checked_key(&name)?).await?))
             }
             Operation::ManagedLock { name } => {
-                lock = Some(host.managed_lock(managed(manifest, &name)?).await?);
+                lock = Some(host.managed_lock(checked_key(&name)?).await?);
                 Ok(Value::Null)
             }
             Operation::StorageGet { key } => Ok(json!(host.storage_get(checked_key(&key)?).await?)),
@@ -425,15 +423,6 @@ async fn answer<H: Host>(
     };
     let reply = answer.await.map_or_else(Reply::Error, Reply::Ok);
     (reply, lock)
-}
-
-/// `name`, if the manifest lists it as a managed secret.
-fn managed<'a>(manifest: &Manifest, name: &'a str) -> Result<&'a str, String> {
-    if manifest.managed_secrets.iter().any(|s| s.name == name) {
-        Ok(name)
-    } else {
-        Err(format!("The manifest declares no managed secret `{name}`."))
-    }
 }
 
 /// The URL as parsed here, so the host sends to exactly what was checked.
@@ -457,7 +446,7 @@ fn checked_key(key: &str) -> Result<&str, String> {
     if (1..=256).contains(&key.len()) {
         Ok(key)
     } else {
-        Err("A storage key is 1 to 256 bytes.".into())
+        Err("A key or name is 1 to 256 bytes.".into())
     }
 }
 
@@ -527,11 +516,7 @@ mod tests {
 
     async fn ask(operation: Value) -> Result<Value, String> {
         let manifest = include_str!("../../../examples/hello/plugin.json");
-        let mut manifest: Manifest = serde_json::from_str(manifest).unwrap();
-        manifest.managed_secrets.push(crate::ManagedSecret {
-            name: "SESSION".into(),
-            description: "A session.".into(),
-        });
+        let manifest = serde_json::from_str(manifest).unwrap();
         let operation = serde_json::from_value(operation).unwrap();
         match answer(&manifest, operation, &Yes).await.0 {
             Reply::Ok(value) => Ok(value),
@@ -567,8 +552,6 @@ mod tests {
         );
         assert!(ask(json!({"op": "storage_get", "key": ""})).await.is_err());
 
-        // Neither kind of secret is reached as the other, so a given one is never written.
-        assert!(secret("SESSION").await.is_err());
         for op in [
             "managed_get",
             "managed_set",
@@ -576,12 +559,11 @@ mod tests {
             "managed_lock",
         ] {
             let with = |name: &str| ask(json!({"op": op, "name": name, "value": "x"}));
-            assert!(with("SESSION").await.is_ok(), "{op}");
-            assert!(with("GITHUB_TOKEN").await.is_err(), "{op}");
-            assert!(with("OTHER").await.is_err(), "{op}");
+            assert!(with("session").await.is_ok(), "{op}");
+            assert!(with("").await.is_err(), "{op}");
         }
         let large = "x".repeat(MAX_MANAGED + 1);
-        let large = json!({"op": "managed_set", "name": "SESSION", "value": large});
+        let large = json!({"op": "managed_set", "name": "session", "value": large});
         assert!(ask(large).await.is_err());
     }
 }

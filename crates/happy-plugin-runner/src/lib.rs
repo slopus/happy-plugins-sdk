@@ -10,7 +10,7 @@ mod bundle;
 mod dev;
 mod sandbox;
 
-pub use bundle::{Bundle, Effect, ManagedSecret, Manifest, Secret, Tool};
+pub use bundle::{Bundle, Effect, Manifest, Secret, Tool};
 pub use dev::DevHost;
 pub use happy_plugin::protocol::{FetchRequest, FetchResponse, Swap};
 pub use sandbox::{CallError, Host, Limits, Plugin};

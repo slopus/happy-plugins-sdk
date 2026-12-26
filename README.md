@@ -57,7 +57,7 @@ happy_plugin::tools! { "hello" => hello }
 | --- | --- |
 | `http::get(url).send().await?` | HTTPS to a host in the manifest's `hosts`. Redirects are not followed. |
 | `secret("NAME").await?` | A secret a person gave the plugin. |
-| `managed::get`, `set`, `delete`, `get_or_renew` | Secrets the plugin gets and keeps itself. |
+| `managed::get`, `set`, `delete`, `get_or_renew` | The plugin's own secrets, which it gets and keeps itself. |
 | `storage::get`, `set`, `delete` | JSON values that outlive a call. |
 | `storage::update` | Changes a value without losing changes made at the same time. |
 | `join_all`, `try_join_all` | Do several things at once. |
@@ -69,18 +69,19 @@ Those that only compute or combine futures, such as `futures`, do.
 
 ### Secrets
 
-There are two kinds, and the manifest lists both:
+There are two kinds:
 
-- **`secrets`** are what the plugin needs from a person, such as an API key or a password. The plugin
-  only reads them.
-- **`managed_secrets`** are what the plugin gets itself, such as a session or OAuth tokens. It reads and
-  writes them, and the app keeps them as secrets, apart from `storage`.
+- **Given:** what the plugin needs from a person, such as an API key or a password. The manifest lists
+  them under `secrets`, and the plugin only reads them.
+- **Managed:** the plugin's own, such as a session or OAuth tokens it got itself. It reads and writes
+  them under any name, without listing them. The app keeps them as secrets, apart from `storage` and
+  from what a person gave.
 
 `managed::get_or_renew` renews a token that has expired. When many calls find that at once, one renews
 it and the others wait for the new one:
 
 ```rust
-let session = managed::get_or_renew("SESSION", |s: &Session| s.expires_at > now_ms(), sign_in).await?;
+let session = managed::get_or_renew("session", |s: &Session| s.expires_at > now_ms(), sign_in).await?;
 ```
 
 [`examples/session`](examples/session) signs in with a username and password, and keeps and refreshes
@@ -95,7 +96,7 @@ a plugin you trust with it.
 ## The manifest
 
 See [`examples/hello/plugin.json`](examples/hello/plugin.json). All of it is required except
-`screenshots`, `hosts`, `secrets` and `managed_secrets`.
+`screenshots`, `hosts` and `secrets`.
 
 - **`icon`** is a square PNG, 128 to 1024 pixels wide. `screenshots` are up to 8 PNGs.
 - **`hosts`** are exact domain names, without wildcards.
@@ -128,7 +129,7 @@ memory, CPU, time, message sizes and requests. Some things are left to your app:
 - Refuse requests to hosts that resolve to private addresses. The included `DevHost` does not, and is
   only for trying plugins on your own computer.
 - Encrypt managed secrets, and make their locks hold across all your machines.
-- Limit how much a plugin stores, and how many calls run at once: by default one call may use up to
+- Limit how much a plugin stores, managed secrets included, and how many calls run at once: by default one call may use up to
   64 MiB, and have 32 requests open.
 
 A plugin in another language needs only to follow [the interface](docs/abi.md).

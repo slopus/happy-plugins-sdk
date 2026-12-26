@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use futures_util::future::{join_all, select};
 use happy_plugin_runner::{
-    Bundle, CallError, FetchRequest, FetchResponse, Host, Limits, Plugin, Swap,
+    Bundle, CallError, DevHost, FetchRequest, FetchResponse, Host, Limits, Plugin, Swap,
 };
 use serde_json::{Value, json};
 use tokio::sync::{OwnedMutexGuard, Semaphore};
@@ -374,16 +374,29 @@ async fn calls_at_once_renew_a_managed_secret_once() {
     let all = || join_all((0..100).map(|_| plugin.call("who_am_i", json!({}), &host)));
     assert!(all().await.iter().all(Result::is_ok));
     assert_eq!((host.count("login"), host.count("refresh")), (1, 0));
-    assert!(host.managed.lock().unwrap()["SESSION"].contains("a1"));
+    assert!(host.managed.lock().unwrap()["session"].contains("a1"));
     assert!(host.storage.lock().unwrap().is_empty());
 
     // Once it has expired, one of them refreshes it.
     let old = json!({"tokens": {"accessToken": "a1", "refreshToken": "r1"}, "expires_at": 1});
     let old = old.to_string();
-    host.managed.lock().unwrap().insert("SESSION".into(), old);
+    host.managed.lock().unwrap().insert("session".into(), old);
     assert!(all().await.iter().all(Result::is_ok));
     assert_eq!((host.count("login"), host.count("refresh")), (1, 1));
-    assert!(host.managed.lock().unwrap()["SESSION"].contains("a2"));
+    assert!(host.managed.lock().unwrap()["session"].contains("a2"));
+}
+
+/// A plugin cannot change what a person gave it, even by using the same name.
+#[tokio::test]
+async fn managed_secrets_are_apart_from_given_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = DevHost::new(dir.path()).unwrap();
+    let set = host.managed_set("GITHUB_TOKEN", "mine".into()).await;
+    assert_eq!(set, Ok(()));
+    assert_eq!(host.secret("GITHUB_TOKEN").await, Ok(None));
+    assert_eq!(host.storage_get("GITHUB_TOKEN").await, Ok(None));
+    let managed = host.managed_get("GITHUB_TOKEN").await;
+    assert_eq!(managed, Ok(Some("mine".into())));
 }
 
 #[tokio::test]
@@ -408,7 +421,7 @@ async fn a_call_that_ends_lets_go_of_its_lock() {
 /// More wait for the lock than may run at once, and the holder still gets its turn.
 #[tokio::test]
 async fn waiting_for_a_lock_takes_no_place() {
-    let lock = |id: u32| json!({"id": id, "op": "managed_lock", "name": "SESSION"});
+    let lock = |id: u32| json!({"id": id, "op": "managed_lock", "name": "session"});
     let mut requests: Vec<Value> = (1..=10).map(lock).collect();
     requests.push(json!({"id": 11, "op": "secret", "name": "USERNAME"}));
     // Answers its first event with the requests, its second (the lock) with nothing new, and its
@@ -600,15 +613,6 @@ fn checks_the_manifest_and_images() {
         ("/hosts/0", json!("a.com/path")),
         ("/secrets/0/name", json!("token")),
         ("/secrets/0/optional", json!("yes")),
-        (
-            "/managed_secrets",
-            json!([{"name": "session", "description": "x"}]),
-        ),
-        // The name of a given one.
-        (
-            "/managed_secrets",
-            json!([{"name": "GITHUB_TOKEN", "description": "x"}]),
-        ),
         ("/tools", json!([])),
         ("/tools/1/name", json!("hello")),
         ("/tools/0/effect", json!("none")),

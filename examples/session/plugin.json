@@ -10,9 +10,6 @@
     { "name": "USERNAME", "description": "Your username, such as the demo user `emilys`." },
     { "name": "PASSWORD", "description": "Your password: `emilyspass` for the demo user." }
   ],
-  "managed_secrets": [
-    { "name": "SESSION", "description": "The tokens the plugin gets when it signs in." }
-  ],
   "tools": [
     {
       "name": "who_am_i",

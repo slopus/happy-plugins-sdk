@@ -75,8 +75,9 @@ Unix epoch.
 Rust SDK keeps JSON in it. `storage_swap` sets `new` only if the key holds `old`, where `null` means
 nothing, and otherwise answers what it holds.
 
-`secret` reads the manifest's `secrets`, and the `managed_` requests its `managed_secrets`, whose values
-are text of at most 64 KiB. A lock is held until its request is canceled, even after the answer, or the
+`secret` reads the manifest's `secrets`. The `managed_` requests are for the plugin's own secrets, which
+the manifest does not list and which never mix with those. Their names are 1 to 256 bytes and their
+values text of at most 64 KiB. A lock is held until its request is canceled, even after the answer, or the
 call ends. A request that waits for a lock does not count towards the requests open at once.
 
 A request the host refuses is an `error` the plugin can handle. An output that is not valid, waiting with
