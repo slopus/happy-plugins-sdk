@@ -1,2 +1,110 @@
 # happy-plugins-sdk
-Write Happy plugins in Rust, compiled to WebAssembly and run in a sandbox.
+
+Write plugins in Rust, compile them to WebAssembly, and run them in a sandbox inside any app.
+
+A plugin is a folder:
+
+```
+plugin.json        what it is, its tools, and what it may reach
+plugin.wasm        its code
+images/icon.png    its images
+```
+
+A plugin offers **tools**: named functions that take JSON and return JSON. It reaches nothing but
+what the SDK offers and its manifest declares: HTTPS to listed hosts, named secrets, its own
+storage, the time and a log.
+
+> Early days: the manifest and the interface may still change before 1.0.
+
+## Try it
+
+You need [Rust](https://rustup.rs).
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install --git https://github.com/slopus/happy-plugins-sdk happy-plugin-runner
+
+git clone https://github.com/slopus/happy-plugins-sdk
+cd happy-plugins-sdk/examples/hello
+happy-plugin build
+happy-plugin run . hello '{"name": "Ada"}'
+happy-plugin run . github_repo '{"repository": "rust-lang/rust"}'
+```
+
+## Write one
+
+Start from a copy of [`examples/hello`](examples/hello). Outside this repository, depend on the SDK
+with `happy-plugin = { git = "https://github.com/slopus/happy-plugins-sdk" }`.
+
+```rust
+use happy_plugin::{Result, storage};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Hello {
+    name: String,
+}
+
+fn hello(input: Hello) -> Result<String> {
+    let times = storage::get::<u32>("times")?.unwrap_or(0) + 1;
+    storage::set("times", &times)?;
+    Ok(format!("Hello, {}! I have said this {times} times.", input.name))
+}
+
+happy_plugin::tools! { "hello" => hello }
+```
+
+| | |
+| --- | --- |
+| `http::get(url).send()?` | HTTPS to a host in the manifest's `hosts`. Redirects are not followed. |
+| `secret("NAME")?` | A secret in the manifest's `secrets`. |
+| `storage::get`, `set`, `delete` | JSON values that outlive a call. |
+| `now_ms()?`, `log("…")` | The time, and the plugin's log. |
+
+Every call starts a fresh instance, so nothing in memory lasts from one call to the next. There are
+no threads, files or sockets, so crates that need them, such as `tokio` and `reqwest`, do not work.
+
+`happy-plugin run` reads secret `NAME` from the environment variable `PLUGIN_SECRET_NAME`.
+
+## The manifest
+
+See [`examples/hello/plugin.json`](examples/hello/plugin.json). All of it is required except
+`screenshots`, `hosts` and `secrets`.
+
+- **`icon`** is a square PNG, 128 to 1024 pixels wide. `screenshots` are up to 8 PNGs.
+- **`hosts`** are exact domain names, without wildcards.
+- **`tools`** each have a JSON Schema for their input and an `effect`: `read`, `write` (can be undone)
+  or `destructive`. The effect is the author's word, for an app to decide such things as whether to
+  ask first. The sandbox does not enforce it.
+
+## Run plugins in your app
+
+```rust
+use happy_plugin_runner::{Bundle, Limits, Plugin};
+
+let bundle = Bundle::open("path/to/dist".as_ref())?;
+let plugin = Plugin::new(&bundle, Limits::default())?;
+let result = plugin.call("hello", serde_json::json!({ "name": "Ada" }), host)?;
+```
+
+`host` is your implementation of the [`Host`](crates/happy-plugin-runner/src/sandbox.rs) trait: how
+to fetch, and where secrets and storage live. A call blocks its thread until it ends.
+
+The sandbox is the [wasmi](https://github.com/wasmi-labs/wasmi) interpreter. It limits each call's
+memory, CPU, time, message sizes and number of host calls. Some things are left to your app:
+
+- Check a tool's input against its schema, if you need more than the plugin's own checks.
+- Refuse requests to hosts that resolve to private addresses. The included `DevHost` does not, and is
+  only for trying plugins on your own computer.
+- Limit how much a plugin stores, and how many calls run at once.
+
+A plugin in another language needs only to follow [the interface](docs/abi.md).
+
+## Develop
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+MIT licensed.

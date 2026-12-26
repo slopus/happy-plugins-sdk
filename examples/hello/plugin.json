@@ -1,0 +1,34 @@
+{
+  "manifest_version": 1,
+  "id": "hello",
+  "name": "Hello",
+  "version": "0.1.0",
+  "description": "Greets people and looks up GitHub repositories.",
+  "icon": "images/icon.png",
+  "hosts": ["api.github.com"],
+  "secrets": [
+    { "name": "GITHUB_TOKEN", "description": "Optional. A GitHub token, for a higher rate limit." }
+  ],
+  "tools": [
+    {
+      "name": "hello",
+      "description": "Greets `name`, and counts how often it has.",
+      "effect": "write",
+      "parameters": {
+        "type": "object",
+        "properties": { "name": { "type": "string" } },
+        "required": ["name"]
+      }
+    },
+    {
+      "name": "github_repo",
+      "description": "The description and stars of a public GitHub repository.",
+      "effect": "read",
+      "parameters": {
+        "type": "object",
+        "properties": { "repository": { "type": "string", "description": "`owner/name`" } },
+        "required": ["repository"]
+      }
+    }
+  ]
+}
