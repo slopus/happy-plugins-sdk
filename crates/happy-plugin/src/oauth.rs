@@ -1,7 +1,7 @@
-//! Signs a person in to another service with OAuth 2, while an instance is set up.
+//! Signs a person in to another service with OAuth 2, from an instance's page.
 //!
 //! ```
-//! use happy_plugin::{Result, Setup, Step, oauth::Provider, secret};
+//! use happy_plugin::{Result, oauth::Provider, secret, ui::*};
 //!
 //! async fn provider() -> Result<Provider> {
 //!     Ok(Provider {
@@ -17,12 +17,21 @@
 //!     provider().await?.check().await
 //! }
 //!
-//! async fn setup(step: Step) -> Result<Setup> {
+//! async fn ui(event: UiEvent) -> Result<Page> {
 //!     let provider = provider().await?;
-//!     match step {
-//!         Step::Returned(parameters) => provider.finish(&parameters).await,
-//!         _ => provider.sign_in().await,
+//!     match event {
+//!         UiEvent::Press(press) if press.action == "sign_in" => {
+//!             let page = Page::new(text("Sign in on the page that opens."));
+//!             return Ok(page.redirect(provider.sign_in().await?));
+//!         }
+//!         UiEvent::Returned(parameters) => provider.finish(&parameters).await?,
+//!         _ => {}
 //!     }
+//!     Ok(if provider.signed_in().await? {
+//!         Page::new(text("You are signed in.")).ready(true)
+//!     } else {
+//!         Page::new(button("Sign in", "sign_in"))
+//!     })
 //! }
 //! # fn main() {}
 //! ```
@@ -36,7 +45,7 @@ use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Result, Setup, http, managed, now_ms, random, rt};
+use crate::{Error, Result, http, managed, now_ms, random, rt};
 
 /// Managed secrets.
 const VERIFIER: &str = "oauth.verifier";
@@ -93,8 +102,8 @@ impl Provider {
         }
     }
 
-    /// Sends the person to the service's sign-in page.
-    pub async fn sign_in(&self) -> Result<Setup> {
+    /// The service's sign-in page, for [`Page::redirect`](crate::ui::Page::redirect).
+    pub async fn sign_in(&self) -> Result<String> {
         let verifier = random().await?;
         managed::set(VERIFIER, &verifier).await?;
         let challenge = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
@@ -107,12 +116,12 @@ impl Provider {
         ]);
         let url = self.authorize_url;
         let and = if url.contains('?') { '&' } else { '?' };
-        Ok(Setup::Redirect(format!("{url}{and}{parameters}")))
+        Ok(format!("{url}{and}{parameters}"))
     }
 
     /// Takes what the page sent back, and keeps the tokens it stands for. Then the instance is
-    /// signed in, and this answers [`Setup::Done`].
-    pub async fn finish(&self, parameters: &BTreeMap<String, String>) -> Result<Setup> {
+    /// signed in.
+    pub async fn finish(&self, parameters: &BTreeMap<String, String>) -> Result<()> {
         let get = |name: &str| parameters.get(name).map(String::as_str);
         if let Some(error) = get("error") {
             let why = get("error_description").unwrap_or(error);
@@ -130,8 +139,17 @@ impl Provider {
                 ("code_verifier", &verifier),
             ])
             .await?;
-        managed::set(TOKENS, &tokens(answer, None)?).await?;
-        Ok(Setup::Done)
+        managed::set(TOKENS, &tokens(answer, None)?).await
+    }
+
+    /// Whether somebody signed in, and nobody signed out since.
+    pub async fn signed_in(&self) -> Result<bool> {
+        Ok(managed::get::<Tokens>(TOKENS).await?.is_some())
+    }
+
+    /// Forgets the tokens. The service may still take them until they expire.
+    pub async fn sign_out(&self) -> Result<()> {
+        managed::delete(TOKENS).await
     }
 
     /// A token for requests, as `authorization: Bearer <token>`. When it is about to expire, one
@@ -151,8 +169,9 @@ impl Provider {
         };
         let tokens = managed::get_or_renew(TOKENS, good, async |old| {
             let refresh = old.and_then(|t| t.refresh_token);
-            let refresh =
-                refresh.ok_or_else(|| Error::new("Sign in again: set it up once more."))?;
+            let refresh = refresh.ok_or_else(|| {
+                Error::new("Nobody is signed in, or not any more. Sign in again.")
+            })?;
             let answer = self
                 .ask(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
                 .await?;

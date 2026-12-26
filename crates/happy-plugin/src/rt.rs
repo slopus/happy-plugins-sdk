@@ -14,7 +14,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use crate::protocol::{Event, EventKind, Operation, Output, Reply, Request, Setup, Step};
+use crate::protocol::{Event, EventKind, Operation, Output, Reply, Request};
+use crate::ui::{Page, UiEvent, column};
 use crate::{Error, Result};
 
 pub type Task = Pin<Box<dyn Future<Output = Result<Value>>>>;
@@ -136,19 +137,11 @@ where
     Box::pin(async move { verify().await.map(|()| Value::Null) })
 }
 
-pub fn setup<I, F>(setup: impl FnOnce(Step<I>) -> F + 'static, step: Step) -> Task
+pub fn ui<F>(ui: impl FnOnce(UiEvent) -> F + 'static, event: UiEvent) -> Task
 where
-    I: DeserializeOwned,
-    F: Future<Output = Result<Setup>>,
+    F: Future<Output = Result<Page>>,
 {
-    Box::pin(async move {
-        let step = match step {
-            Step::Start => Step::Start,
-            Step::Answers(answers) => Step::Answers(parse(answers)?),
-            Step::Returned(parameters) => Step::Returned(parameters),
-        };
-        Ok(serde_json::to_value(setup(step).await?)?)
-    })
+    Box::pin(async move { Ok(serde_json::to_value(ui(event).await?)?) })
 }
 
 pub fn run<I, O, F>(tool: impl FnOnce(I) -> F + 'static, input: Value) -> Task
@@ -168,7 +161,7 @@ fn parse<I: DeserializeOwned>(input: Value) -> Result<I> {
 pub fn missing(call: EventKind) -> Task {
     Box::pin(async {
         match call {
-            EventKind::Setup { .. } => Ok(serde_json::to_value(Setup::Done)?),
+            EventKind::Ui { .. } => Ok(serde_json::to_value(Page::new(column()).ready(true))?),
             EventKind::Tool { name, .. } => {
                 Err(Error::new(format!("This plugin has no tool `{name}`.")))
             }

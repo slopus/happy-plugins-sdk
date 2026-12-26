@@ -7,11 +7,15 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD},
+};
 use futures_util::future::{join_all, select};
+use happy_plugin_runner::ui::{Node, Press, UiEvent};
 use happy_plugin_runner::{
-    Bundle, CallError, DevHost, FetchRequest, FetchResponse, Host, Instance, Limits, Network,
-    Plugin, Setup, Step, Swap, returned,
+    Bundle, CallError, DevHost, FetchRequest, FetchResponse, Host, Instance, Limits, Network, Page,
+    Plugin, Redirect, Swap, returned,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -250,7 +254,7 @@ fn module(alloc: &str, step: &str, data: &str) -> Plugin {
 }
 
 fn bundle(alloc: &str, step: &str, data: &str) -> Bundle {
-    let data = data.replace('"', "\\\"");
+    let data = data.replace('\\', "\\\\").replace('"', "\\\"");
     let wat = format!(
         r#"(module
              (memory (export "memory") 1)
@@ -373,45 +377,68 @@ async fn verifying_has_no_storage_and_no_managed_secrets() {
     assert!(host.storage.lock().unwrap().is_empty());
     assert!(host.managed.lock().unwrap().is_empty());
     // The same requests of an instance do succeed.
-    let set_up = plugin.setup(Step::Start, &host).await;
+    let set_up = plugin.ui(UiEvent::Open, &host).await;
     assert!(matches!(set_up, Err(CallError::Stopped(why)) if why.contains("panicked")));
 }
 
+fn press(action: &str, inputs: &[(&str, &str)]) -> UiEvent {
+    UiEvent::Press(Press {
+        action: action.into(),
+        inputs: (inputs.iter())
+            .map(|(n, v)| ((*n).into(), (*v).into()))
+            .collect(),
+    })
+}
+
+/// The page as text, to look for what it shows.
+fn shown(page: &Page) -> String {
+    serde_json::to_string(&page.ui).unwrap()
+}
+
 #[tokio::test]
-async fn sets_up_each_instance_by_its_answers() {
+async fn each_instance_has_a_page_with_state_the_plugin_keeps() {
     let (plugin, ada, bob) = (hello(), TestHost::default(), TestHost::default());
     for (host, greeting) in [(&ada, "Hi"), (&bob, "Yo")] {
-        let Ok(Setup::Ask(form)) = plugin.setup(Step::Start, host).await else {
-            panic!("no form");
-        };
-        assert_eq!(form["children"][0]["name"], "greeting");
-        assert_eq!(form["children"][0]["default"], "Hello");
-        // Left empty: it asks again.
-        let empty = plugin
-            .setup(Step::Answers(json!({"greeting": null})), host)
-            .await;
-        assert_eq!(empty, Ok(Setup::Ask(form)));
-        let answers = json!({"greeting": greeting});
-        assert_eq!(
-            plugin.setup(Step::Answers(answers), host).await,
-            Ok(Setup::Done)
-        );
-        // Once more shows what it is.
-        let again = plugin.setup(Step::Start, host).await;
-        assert!(matches!(again, Ok(Setup::Ask(f)) if f["children"][0]["default"] == greeting));
+        let page = plugin.ui(UiEvent::Open, host).await.unwrap();
+        assert!(shown(&page).contains(r#""value":"Hello""#) && !page.ready);
+        let empty = plugin.ui(press("save", &[("greeting", " ")]), host).await;
+        let empty = empty.unwrap();
+        assert!(shown(&empty).contains("Write a greeting first.") && !empty.ready);
+        let saved = plugin.ui(press("save", &[("greeting", greeting)]), host);
+        assert!(saved.await.unwrap().ready);
+        // Opened again, by whoever, it shows what it is.
+        let page = plugin.ui(UiEvent::Open, host).await.unwrap();
+        assert!(shown(&page).contains(&format!(r#""value":"{greeting}""#)) && page.ready);
     }
     for (host, expected) in [(&ada, "Hi, Eve!"), (&bob, "Yo, Eve!")] {
         let result = plugin.call("hello", json!({"name": "Eve"}), host).await;
         assert_eq!(result.unwrap()["greeting"], expected);
     }
 
-    let wrong = plugin
-        .setup(Step::Answers(json!({"greeting": 1})), &ada)
-        .await;
-    assert!(matches!(wrong, Err(CallError::Failed(_))));
-    // One that asks nothing is ready at once.
-    let nothing = session().setup(Step::Start, &TestHost::default()).await;
-    assert_eq!(nothing, Ok(Setup::Done));
+    // One without a page is ready at once.
+    let none = session().ui(UiEvent::Open, &TestHost::default()).await;
+    let none = none.unwrap();
+    assert!(none.ready && matches!(none.ui, Node::Flex(f) if f.children.is_empty()));
+}
+
+#[tokio::test]
+async fn takes_a_persons_own_key_and_never_shows_it() {
+    let (plugin, host) = (hello(), TestHost::default());
+    let wrong = plugin.ui(press("use_token", &[("token", "wrong")]), &host);
+    assert!(matches!(wrong.await, Err(CallError::Failed(why)) if why.contains("401")));
+    let page = plugin.ui(press("use_token", &[("token", "t0ken")]), &host);
+    let page = shown(&page.await.unwrap());
+    assert!(page.contains("your own GitHub token") && !page.contains("t0ken"));
+    assert!(host.managed.lock().unwrap()["github_token"].contains("t0ken"));
+    assert!(host.storage.lock().unwrap().is_empty());
+
+    let repos = plugin.call("github_repos", json!({"repositories": ["a/b"]}), &host);
+    repos.await.unwrap();
+    let sent = host.fetched.lock().unwrap().last().unwrap().headers.clone();
+    assert!(sent.contains(&("authorization".into(), "Bearer t0ken".into())));
+
+    plugin.ui(press("forget_token", &[]), &host).await.unwrap();
+    assert!(host.managed.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -425,21 +452,28 @@ async fn signs_an_instance_in_with_oauth() {
     let bad = plugin.verify(&bad).await;
     assert!(matches!(bad, Err(CallError::Failed(why)) if why.contains("invalid_client")));
 
-    let Ok(Setup::Redirect { url, state }) = plugin.setup(Step::Start, &host).await else {
-        panic!("no redirect");
-    };
+    let page = plugin.ui(UiEvent::Open, &host).await.unwrap();
+    assert!(!page.ready && page.redirect.is_none());
+    let page = plugin.ui(press("sign_in", &[]), &host).await.unwrap();
+    assert!(!page.ready);
+    let Redirect { url, state } = page.redirect.unwrap();
     let sent = form(url.split_once('?').unwrap().1);
     assert_eq!((&*sent["redirect_uri"], &*sent["state"]), (BACK, &*state));
-    let step = returned(&format!("code=c1&state={state}"), &state).unwrap();
-    assert_eq!(plugin.setup(step.clone(), &host).await, Ok(Setup::Done));
+    let event = returned(&format!("code=c1&state={state}"), &state).unwrap();
+    let page = plugin.ui(event.clone(), &host).await.unwrap();
+    assert!(page.ready && shown(&page).contains("Signed in as Bearer a1."));
 
     // The code went with what the page's challenge was made from.
-    let body = host.fetched.lock().unwrap().last().unwrap().body.clone();
+    let body = {
+        let fetched = host.fetched.lock().unwrap();
+        let mut tokens = fetched.iter().rev().filter(|r| r.url.ends_with("token"));
+        tokens.next().unwrap().body.clone()
+    };
     let verifier = form(&body.unwrap())["code_verifier"].clone();
     let challenge = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(verifier));
     assert_eq!(sent["code_challenge"], challenge);
     // Which works once.
-    let again = plugin.setup(step, &host).await;
+    let again = plugin.ui(event, &host).await;
     assert!(matches!(again, Err(CallError::Failed(why)) if why.contains("No sign-in")));
 
     let who = || plugin.call("who_am_i", json!({}), &host);
@@ -454,29 +488,157 @@ async fn signs_an_instance_in_with_oauth() {
     assert_eq!(host.count("token"), before + 1);
     assert!(host.managed.lock().unwrap()["oauth.tokens"].contains("r1"));
     assert!(host.storage.lock().unwrap().is_empty());
+    assert!(
+        !plugin
+            .ui(press("sign_out", &[]), &host)
+            .await
+            .unwrap()
+            .ready
+    );
+    assert!(who().await.is_err());
 }
 
 #[tokio::test]
 async fn a_declined_sign_in_sets_nothing_up() {
     let (plugin, host) = (oauth(), TestHost::signed_up());
-    let step = returned("error=access_denied&state=s", "s").unwrap();
-    let declined = plugin.setup(step, &host).await;
+    let event = returned("error=access_denied&state=s", "s").unwrap();
+    let declined = plugin.ui(event, &host).await;
     assert!(matches!(declined, Err(CallError::Failed(why)) if why.contains("access_denied")));
     let call = plugin.call("who_am_i", json!({}), &host).await;
     assert!(matches!(call, Err(CallError::Failed(why)) if why.contains("Sign in again")));
 }
 
 #[tokio::test]
-async fn refuses_a_setup_that_is_not_one() {
-    for (answer, why) in [
-        (json!("later"), "its setup is not valid"),
-        (json!({"ask": "a password"}), "its form is not an object"),
+async fn refuses_a_page_an_app_cannot_show() {
+    let page = async |page: Value| {
+        let output = json!({"result": {"ok": page}}).to_string();
+        // Below where `module` puts the event.
+        assert!(output.len() < 60_000);
+        let step = format!("(i64.const {})", output.len());
+        let plugin = module("i32.const 60000", &step, &output);
+        plugin.ui(UiEvent::Open, &TestHost::default()).await
+    };
+    let button = json!({"type": "button", "label": "Go", "action": "go"});
+    let input = json!({"type": "input", "name": "a", "label": "A"});
+    let flex = |children: Vec<Value>| json!({"type": "flex", "children": children});
+    let nested = |depth: usize| (1..depth).fold(button.clone(), |inner, _| flex(vec![inner]));
+    let picture = BASE64_STANDARD.encode(&example().images["images/icon.png"][..64]);
+    let png = |data: &str| json!({"type": "image", "alt": "", "src": format!("data:image/png;base64,{data}")});
+    for good in [
+        button.clone(),
+        input.clone(),
+        json!({"type": "text", "text": "<b>as it is</b>\n"}),
+        json!({"type": "image", "src": "images/icon.png", "alt": ""}),
+        png(&picture),
+        json!({"type": "flex", "direction": "row", "gap": 8, "align": "end", "justify": "space_between", "wrap": true, "children": []}),
+        flex(vec![button.clone(); 199]),
+        nested(8),
     ] {
-        let output = json!({"result": {"ok": answer}}).to_string();
-        let plugin = module(ALLOC, &format!("(i64.const {})", output.len()), &output);
-        let set_up = plugin.setup(Step::Start, &TestHost::default()).await;
-        assert_eq!(set_up, Err(CallError::Stopped(why.into())));
+        let shown = page(json!({"ui": good})).await;
+        assert!(shown.is_ok_and(|p| !p.ready), "{good}");
     }
+    let with = |node: &Value, at: &str, value: Value| {
+        let mut node = node.clone();
+        node[at] = value;
+        json!({ "ui": node })
+    };
+    for bad in [
+        json!("later"),
+        json!({}),
+        json!({"ui": button, "extra": 1}),
+        json!({"ui": {"type": "html", "html": "<script>"}}),
+        json!({"ui": {"type": "image", "src": "https://example.com/a.png", "alt": ""}}),
+        json!({"ui": {"type": "image", "src": "plugin.wasm", "alt": ""}}),
+        json!({"ui": png("bm90IGEgcG5n")}),
+        json!({"ui": png("\" onerror=x")}),
+        json!({"ui": flex(vec![button.clone(); 200])}),
+        json!({"ui": nested(9)}),
+        json!({"ui": flex(vec![input.clone(), input.clone()])}),
+        with(&flex(vec![]), "gap", json!(65)),
+        with(&button, "label", json!(" ")),
+        with(&button, "onclick", json!("x")),
+        with(&button, "action", json!("x".repeat(1001))),
+        with(&input, "name", json!("A b")),
+        json!({"ui": {"type": "input", "name": "a", "label": "A", "secret": true, "value": "s"}}),
+    ] {
+        let shown = page(bad.clone()).await;
+        assert!(
+            matches!(&shown, Err(CallError::Stopped(why)) if why.contains("not valid")),
+            "{bad}: {shown:?}"
+        );
+    }
+}
+
+/// A process that ends with the test.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `happy-plugin ui`, as a browser uses it.
+#[tokio::test]
+async fn the_command_shows_the_page_to_this_browser_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let dist = dir.path().join("dist");
+    std::fs::create_dir_all(dist.join("images")).unwrap();
+    let bundle = example();
+    let manifest = serde_json::to_vec(&bundle.manifest).unwrap();
+    std::fs::write(dist.join("plugin.json"), manifest).unwrap();
+    std::fs::write(dist.join("plugin.wasm"), &bundle.wasm).unwrap();
+    std::fs::write(
+        dist.join("images/icon.png"),
+        &bundle.images["images/icon.png"],
+    )
+    .unwrap();
+    let command = Command::new(env!("CARGO_BIN_EXE_happy-plugin"))
+        .arg("ui")
+        .arg(dir.path())
+        .env("PLUGIN_PORT", "0")
+        .env_remove("PLUGIN_INSTANCE")
+        .env_remove("PLUGIN_SECRET_GITHUB_TOKEN")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut command = Running(command);
+    let mut line = String::new();
+    let mut stdout = std::io::BufReader::new(command.0.stdout.take().unwrap());
+    std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+    let address = line.split([' ', ',']).nth(1).unwrap();
+
+    let browser = reqwest::Client::builder().no_proxy().build().unwrap();
+    let page = browser
+        .get(address)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("not ready") && page.contains("src=\"data:image/png;base64,"));
+    let body = "action=save&input.greeting=%3Cb%3E%22Hi";
+    let save = |origin: &str| {
+        browser
+            .post(address)
+            .header("origin", origin)
+            .body(body)
+            .send()
+    };
+    assert_eq!(save("https://evil.example").await.unwrap().status(), 400);
+    let saved = save(address).await.unwrap().text().await.unwrap();
+    assert!(
+        saved.contains("is ready") && saved.contains("value=\"&lt;b&gt;&quot;Hi\""),
+        "{saved}"
+    );
+    let named = browser.get(address).header("host", "evil.example").send();
+    assert_eq!(named.await.unwrap().status(), 400);
+    let forged = browser
+        .get(format!("{address}/callback?code=x&state="))
+        .send();
+    assert_eq!(forged.await.unwrap().status(), 400);
 }
 
 #[tokio::test]
@@ -856,6 +1018,8 @@ fn checks_the_manifest_and_images() {
         ("/icon", json!("../icon.png")),
         ("/icon", json!("/etc/icon.png")),
         ("/icon", json!("bad.png")),
+        ("/images", json!(["../a.png"])),
+        ("/images", json!(["bad.png"])),
         ("/network", json!("everything")),
         ("/network", json!(["api.github.com"])),
         ("/network", json!({"unrestricted": true})),

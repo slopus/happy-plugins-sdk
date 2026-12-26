@@ -24,8 +24,8 @@
 //! # Instances
 //!
 //! A plugin is added to an app once, by its operator, who gives it the manifest's secrets. After
-//! that it can have any number of instances, each set up by whoever uses it, and each with its own
-//! [`storage`] and [`managed`] secrets. See [`plugin!`] for the code that runs at each point.
+//! that it can have any number of instances, each with its own [`storage`] and [`managed`] secrets,
+//! and its own page, [`ui`], where whoever uses it sets it up. See [`plugin!`] for the code that runs at each point.
 //!
 //! # Concurrency
 //!
@@ -38,13 +38,13 @@ pub mod oauth;
 pub mod protocol;
 #[doc(hidden)]
 pub mod rt;
+pub mod ui;
 
 pub use futures_util::future::{join_all, try_join_all};
 pub use serde;
 pub use serde_json::{self, Value, json};
 
 use protocol::Operation;
-pub use protocol::{Setup, Step};
 
 /// Why a tool failed: a message for whoever called it. `?` makes one from any error.
 #[derive(Debug)]
@@ -210,13 +210,13 @@ pub mod storage {
 /// Exports the plugin: its `tools`, and optionally what runs before them.
 ///
 /// ```
-/// # use happy_plugin::{Result, Setup, Step, Value};
+/// # use happy_plugin::{Result, Value, ui::{Page, UiEvent, text}};
 /// # async fn verify() -> Result<()> { Ok(()) }
-/// # async fn setup(_: Step) -> Result<Setup> { Ok(Setup::Done) }
+/// # async fn ui(_: UiEvent) -> Result<Page> { Ok(Page::new(text("Hi")).ready(true)) }
 /// # async fn hello(_: Value) -> Result<()> { Ok(()) }
 /// happy_plugin::plugin! {
 ///     verify: verify,
-///     setup: setup,
+///     ui: ui,
 ///     tools: { "hello" => hello },
 /// }
 /// # fn main() {}
@@ -225,18 +225,15 @@ pub mod storage {
 /// - `verify` is an `async fn() -> Result<()>` that runs when the plugin is added, before it has any
 ///   instance. It checks that the plugin works with the secrets it was given: an error means that no
 ///   instance can be made. It has no [`storage`] and no [`managed`] secrets.
-/// - `setup` is an `async fn(Step<Answers>) -> Result<Setup>` that makes an instance ready. It first
-///   gets [`Step::Start`], and answers [`Setup::Done`], a form to show ([`Setup::Ask`]) or a page to
-///   send the person to ([`Setup::Redirect`]). It then gets the answers or what the page sent back,
-///   keeps what it needs in [`storage`], and answers the same way again. For a sign-in, see
-///   [`oauth`]. Setting up an instance once more starts from the start, too.
+/// - `ui` is an `async fn(UiEvent) -> Result<Page>` that shows an instance's page, where people set it
+///   up. See [`ui`](crate::ui). Without it, an instance has no page and is ready at once.
 /// - `tools` has each name in `plugin.json` with the `async fn` that runs it, which takes one
 ///   deserializable input and returns [`Result`] of something serializable.
 #[macro_export]
 macro_rules! plugin {
     (
         $(verify: $verify:path,)?
-        $(setup: $setup:path,)?
+        $(ui: $ui:path,)?
         tools: { $($name:literal => $run:path),+ $(,)? } $(,)?
     ) => {
         #[unsafe(no_mangle)]
@@ -252,7 +249,7 @@ macro_rules! plugin {
             let event = unsafe { $crate::rt::take(ptr, len) };
             $crate::rt::step(&event, |call| match call {
                 $(EventKind::Verify => $crate::rt::verify($verify),)?
-                $(EventKind::Setup { step } => $crate::rt::setup($setup, step),)?
+                $(EventKind::Ui { event } => $crate::rt::ui($ui, event),)?
                 $(EventKind::Tool { name, input } if name == $name => $crate::rt::run($run, input),)+
                 call => $crate::rt::missing(call),
             })

@@ -1,7 +1,8 @@
-//! The operator gives the app's client ID and secret. Whoever makes an instance signs in.
+//! The operator gives the app's client ID and secret. Whoever makes an instance signs in on its page.
 
 use happy_plugin::oauth::Provider;
-use happy_plugin::{Result, Setup, Step, http, secret};
+use happy_plugin::ui::{Page, UiEvent, button, column, text};
+use happy_plugin::{Result, http, secret};
 use serde::{Deserialize, Serialize};
 
 const SERVER: &str = "https://demo.duendesoftware.com/connect";
@@ -21,13 +22,29 @@ async fn verify() -> Result<()> {
     provider().await?.check().await
 }
 
-/// Runs when an instance is made: sends the person to sign in, then keeps their tokens.
-async fn setup(step: Step) -> Result<Setup> {
+/// An instance's page: signs its person in and out.
+async fn ui(event: UiEvent) -> Result<Page> {
     let provider = provider().await?;
-    match step {
-        Step::Returned(parameters) => provider.finish(&parameters).await,
-        _ => provider.sign_in().await,
+    match event {
+        UiEvent::Press(press) if press.action == "sign_in" => {
+            let page = Page::new(text("Sign in on the page that opens, then come back."));
+            return Ok(page.redirect(provider.sign_in().await?));
+        }
+        UiEvent::Press(press) if press.action == "sign_out" => provider.sign_out().await?,
+        UiEvent::Returned(parameters) => provider.finish(&parameters).await?,
+        _ => {}
     }
+    if !provider.signed_in().await? {
+        let page = column()
+            .child(text("Sign in to use this plugin."))
+            .child(button("Sign in", "sign_in"));
+        return Ok(Page::new(page));
+    }
+    let person = who_am_i(Nothing {}).await?;
+    let page = column()
+        .child(text(format!("Signed in as {}.", person.name)))
+        .child(button("Sign out", "sign_out"));
+    Ok(Page::new(page).ready(true))
 }
 
 #[derive(Deserialize)]
@@ -47,6 +64,6 @@ async fn who_am_i(_: Nothing) -> Result<Person> {
 
 happy_plugin::plugin! {
     verify: verify,
-    setup: setup,
+    ui: ui,
     tools: { "who_am_i" => who_am_i },
 }

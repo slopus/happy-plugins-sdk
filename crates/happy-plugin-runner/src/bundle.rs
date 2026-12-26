@@ -12,6 +12,7 @@ const MAX_MANIFEST: u64 = 256 * 1024;
 const MAX_WASM: u64 = 8 * 1024 * 1024;
 const MAX_IMAGE: u64 = 2 * 1024 * 1024;
 const MAX_SCREENSHOTS: usize = 8;
+const MAX_IMAGES: usize = 32;
 
 /// `plugin.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -28,6 +29,9 @@ pub struct Manifest {
     /// PNGs.
     #[serde(default)]
     pub screenshots: Vec<String>,
+    /// PNGs its page shows, besides those above.
+    #[serde(default)]
+    pub images: Vec<String>,
     /// Where it may send HTTPS requests. Nowhere unless given.
     #[serde(default)]
     pub network: Network,
@@ -125,6 +129,10 @@ impl Manifest {
             self.screenshots.len() <= MAX_SCREENSHOTS,
             "at most {MAX_SCREENSHOTS} screenshots"
         );
+        ensure!(
+            self.images.len() <= MAX_IMAGES,
+            "at most {MAX_IMAGES} images"
+        );
         if let Network::Domains(domains) = &self.network {
             for domain in domains {
                 ensure!(
@@ -165,7 +173,9 @@ impl Manifest {
 
     /// The image files it names.
     pub fn images(&self) -> impl Iterator<Item = &String> {
-        std::iter::once(&self.icon).chain(&self.screenshots)
+        std::iter::once(&self.icon)
+            .chain(&self.screenshots)
+            .chain(&self.images)
     }
 }
 
@@ -252,7 +262,7 @@ pub(crate) fn read_file(file: &Path, max: u64) -> Result<Vec<u8>> {
 }
 
 /// Width and height from the header alone; whoever shows an image decodes it with care.
-fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")?;
     let number = |at: usize| Some(u32::from_be_bytes(rest.get(at..at + 4)?.try_into().ok()?));
     Some((number(0)?, number(4)?))

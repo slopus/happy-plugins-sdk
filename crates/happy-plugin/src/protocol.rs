@@ -3,10 +3,10 @@
 //! Built plugins keep speaking the version they were built with. Within `plugin_step_v1` only
 //! add: new events, operations and optional fields. Anything else is a new export.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::ui::UiEvent;
 
 /// What the host gives the plugin, one at a time.
 #[derive(Debug, Serialize, Deserialize)]
@@ -25,8 +25,8 @@ pub struct Event {
 pub enum EventKind {
     /// A first event: check that the plugin works with the secrets it was given.
     Verify,
-    /// A first event: set up an instance.
-    Setup { step: Step },
+    /// A first event: something happened on the instance's page.
+    Ui { event: UiEvent },
     /// A first event: run this tool.
     Tool { name: String, input: Value },
     /// The answer to one of the plugin's requests.
@@ -97,30 +97,6 @@ pub enum Operation {
     StorageDelete {
         key: String,
     },
-}
-
-/// Where the setup of an instance goes on from.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Step<Answers = Value> {
-    Start,
-    /// The answers to the form of [`Setup::Ask`].
-    Answers(Answers),
-    /// The person is back from the page of [`Setup::Redirect`], with these query parameters.
-    Returned(BTreeMap<String, String>),
-}
-
-/// How far the setup of an instance is.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Setup {
-    /// Show this Gen UI form, then run setup again with its answers.
-    Ask(Value),
-    /// Send the person to this page, such as an OAuth sign-in, then run setup again with what it
-    /// sends back. The host adds the parameters `redirect_uri` and `state`, and checks `state`.
-    Redirect(String),
-    /// The instance is ready for use.
-    Done,
 }
 
 /// `{"ok": …}` or `{"error": "…"}`.

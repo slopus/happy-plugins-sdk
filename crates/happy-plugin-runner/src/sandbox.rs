@@ -7,9 +7,9 @@ use futures_util::StreamExt;
 use futures_util::future::{AbortHandle, abortable};
 use futures_util::stream::FuturesUnordered;
 use happy_plugin::protocol::{
-    Event, EventKind, FetchRequest, FetchResponse, Operation, Output, Reply, Request,
-    Setup as Asked, Step, Swap,
+    Event, EventKind, FetchRequest, FetchResponse, Operation, Output, Reply, Request, Swap,
 };
+use happy_plugin::ui::{Node, Page as Asked, UiEvent};
 use serde_json::{Value, json};
 use wasmi::errors::HostError;
 use wasmi::{
@@ -137,34 +137,38 @@ impl<H: Host> Instance for NoInstance<'_, H> {
     }
 }
 
-/// How far the setup of an instance is.
-#[derive(Clone, PartialEq)]
-pub enum Setup {
-    /// Show this Gen UI form, then go on with [`Step::Answers`].
-    Ask(Value),
-    /// Send the person's browser to `url`. When it comes back to [`Host::redirect_uri`], go on with
-    /// what [`returned`] makes of its query. Keep `state` until then, with the instance and the
-    /// person it was made for: go on only for the same person, and only once.
-    Redirect { url: String, state: String },
-    /// The instance is ready for use.
-    Done,
+/// An instance's page as it is now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Page {
+    /// What to show, checked. Each [`Image`](happy_plugin::ui::Image)'s `src` is a path in
+    /// [`Bundle::images`] or a PNG as a `data:` URL.
+    pub ui: Node,
+    /// Whether the instance's tools can be used now.
+    pub ready: bool,
+    pub redirect: Option<Redirect>,
 }
 
-impl std::fmt::Debug for Setup {
-    /// Without what is private to the one setup.
+/// Send the person's browser to `url`, and go on showing the page meanwhile. When the browser comes
+/// back to [`Host::redirect_uri`], go on with what [`returned`] makes of its query. Keep `state` until
+/// then, with the instance and the person it was made for: go on only for the same person, and only
+/// once.
+#[derive(Clone, PartialEq)]
+pub struct Redirect {
+    pub url: String,
+    pub state: String,
+}
+
+impl std::fmt::Debug for Redirect {
+    /// Without what is private to the one person.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Ask(form) => f.debug_tuple("Ask").field(form).finish(),
-            Self::Redirect { .. } => f.write_str("Redirect { .. }"),
-            Self::Done => f.write_str("Done"),
-        }
+        f.write_str("Redirect { .. }")
     }
 }
 
-/// The step that follows [`Setup::Redirect`], from the query a browser came back with
+/// The event that follows a [`Redirect`], from the query a browser came back with
 /// (`code=…&state=…`). Fails if it does not carry `state`: then it is not from that redirect, and
 /// may be somebody else's sign-in. It holds a sign-in code, so log neither.
-pub fn returned(query: &str, state: &str) -> Result<Step, &'static str> {
+pub fn returned(query: &str, state: &str) -> Result<UiEvent, &'static str> {
     let mut parameters = BTreeMap::new();
     for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
         if parameters.insert(name.into(), value.into()).is_some() {
@@ -172,9 +176,9 @@ pub fn returned(query: &str, state: &str) -> Result<Step, &'static str> {
         }
     }
     if state.is_empty() || parameters.remove("state").as_deref() != Some(state) {
-        return Err("it does not belong to this setup");
+        return Err("it does not belong to this sign-in");
     }
-    Ok(Step::Returned(parameters))
+    Ok(UiEvent::Returned(parameters))
 }
 
 /// What one call may use.
@@ -294,28 +298,28 @@ impl Plugin {
         Ok(())
     }
 
-    /// Sets up an instance. Begin with [`Step::Start`], do what the answer says and run this again
-    /// with what came of it, until it is [`Setup::Done`]: only then call tools. A form or a page comes
-    /// from the plugin, so check it as you do anything you did not write.
-    pub async fn setup<I: Instance>(&self, step: Step, instance: &I) -> Result<Setup, CallError> {
-        let setup = self.start(EventKind::Setup { step }, instance).await?;
-        match serde_json::from_value(setup) {
-            Ok(Asked::Ask(form)) if !form.is_object() => {
-                Err(CallError::Stopped("its form is not an object".into()))
-            }
-            Ok(Asked::Ask(form)) => Ok(Setup::Ask(form)),
-            Ok(Asked::Redirect(url)) => {
-                redirect(&self.manifest, &url, instance.redirect_uri()).map_err(CallError::Failed)
-            }
-            Ok(Asked::Done) => Ok(Setup::Done),
-            Err(_) => Err(CallError::Stopped("its setup is not valid".into())),
-        }
+    /// Tells an instance's page what happened on it, and answers what it shows now. Begin with
+    /// [`UiEvent::Open`], which also tells whether the instance is ready. The plugin keeps all state:
+    /// show each page in place of the last. If this fails, show why and keep the last page.
+    pub async fn ui<I: Instance>(&self, event: UiEvent, instance: &I) -> Result<Page, CallError> {
+        let page = self.start(EventKind::Ui { event }, instance).await?;
+        let invalid = |why| CallError::Stopped(format!("its page is not valid: {why}"));
+        let page: Asked = serde_json::from_value(page).map_err(|e| invalid(e.to_string()))?;
+        crate::page::check(&self.manifest, &page.ui).map_err(invalid)?;
+        let redirect = page.redirect.map(|url| {
+            redirect(&self.manifest, &url, instance.redirect_uri()).map_err(CallError::Failed)
+        });
+        Ok(Page {
+            ui: page.ui,
+            ready: page.ready,
+            redirect: redirect.transpose()?,
+        })
     }
 
     /// Runs `tool` with `input`. Any number of calls may run at once, on Tokio with its timer
     /// enabled, each in a sandbox of its own that is gone when this ends. While a call waits for
     /// the host it holds memory but no thread, and one that computes lets others run between.
-    /// Dropping the future ends the call. The same holds for `verify` and `setup`.
+    /// Dropping the future ends the call. The same holds for `verify` and `ui`.
     pub async fn call<I: Instance>(
         &self,
         tool: &str,
@@ -586,7 +590,7 @@ fn random() -> Result<String, String> {
 }
 
 /// The page to send a person to, which will send them back to `back` with a `state` of ours.
-fn redirect(manifest: &Manifest, url: &str, back: Option<String>) -> Result<Setup, String> {
+fn redirect(manifest: &Manifest, url: &str, back: Option<String>) -> Result<Redirect, String> {
     let back = back.ok_or("This app has no address to come back to.")?;
     let url = allowed_url(manifest, url)?;
     let mut url = url::Url::parse(&url).map_err(|e| format!("The URL is not valid: {e}."))?;
@@ -597,7 +601,7 @@ fn redirect(manifest: &Manifest, url: &str, back: Option<String>) -> Result<Setu
     (url.query_pairs_mut())
         .append_pair("redirect_uri", &back)
         .append_pair("state", &state);
-    Ok(Setup::Redirect {
+    Ok(Redirect {
         url: url.into(),
         state,
     })
@@ -792,13 +796,11 @@ mod tests {
         let to = |url: &str, back: Option<&str>| redirect(&manifest(), url, back.map(Into::into));
         let back = Some("https://app.example/back?a=b");
         let page = "https://api.github.com/authorize?client_id=x";
-        let Ok(Setup::Redirect { url, state }) = to(page, back) else {
-            panic!("no redirect");
-        };
+        let Redirect { url, state } = to(page, back).unwrap();
         assert_eq!(state.len(), 64);
         let uri = "https%3A%2F%2Fapp.example%2Fback%3Fa%3Db";
         assert_eq!(url, format!("{page}&redirect_uri={uri}&state={state}"));
-        assert!(to(page, back) != Ok(Setup::Redirect { url, state }));
+        assert_ne!(to(page, back).unwrap().state, state);
 
         assert!(to(page, None).is_err());
         for bad in [
@@ -814,9 +816,9 @@ mod tests {
 
     #[test]
     fn takes_back_only_its_own_state() {
-        let step = returned("code=a%20b&state=s1&iss=x", "s1");
+        let event = returned("code=a%20b&state=s1&iss=x", "s1");
         let expected = [("code", "a b"), ("iss", "x")].map(|(n, v)| (n.into(), v.into()));
-        assert_eq!(step, Ok(Step::Returned(expected.into())));
+        assert_eq!(event, Ok(UiEvent::Returned(expected.into())));
         for query in [
             "code=a",
             "code=a&state=s2",

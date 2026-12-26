@@ -19,8 +19,9 @@ It comes into use in two steps:
 1. **The operator adds it**, once: gives it the secrets its manifest lists. The plugin's own code then
    verifies that it works with them. Nobody is asked anything else, and nobody can make an instance
    until it succeeds.
-2. **Anyone makes an instance**: the plugin returns a form to show or a page to sign in on, gets what
-   came of it, and says when it is ready. Each instance has its own settings, storage and sessions.
+2. **Anyone makes an instance**, and sets it up on its page: text, images, buttons and inputs that the
+   plugin shows. Each instance has its own page, storage and secrets, and the plugin keeps all of its
+   state.
 
 > Early days: the manifest and the interface may still change before 1.0.
 
@@ -36,8 +37,7 @@ git clone https://github.com/slopus/happy-plugins-sdk
 cd happy-plugins-sdk/examples/hello
 happy-plugin build
 happy-plugin verify
-happy-plugin setup .                              # shows its form
-happy-plugin setup . '{"greeting": "Good day"}'   # answers it
+happy-plugin ui        # open its page in the browser, and press Save
 happy-plugin run . hello '{"name": "Ada"}'
 happy-plugin run . github_repos '{"repositories": ["rust-lang/rust", "wasmi-labs/wasmi"]}'
 ```
@@ -74,6 +74,7 @@ happy_plugin::plugin! {
 | `storage::get`, `set`, `delete` | The instance's JSON values, which outlive a call. |
 | `storage::update` | Changes a value without losing changes made at the same time. |
 | `join_all`, `try_join_all` | Do several things at once. |
+| `ui::*` | What an instance's page shows. |
 | `oauth::Provider` | Signs a person in to another service. |
 | `now_ms()`, `random()`, `log("…")` | The time, 256 random bits, and the plugin's log. |
 
@@ -81,67 +82,89 @@ Every call starts from nothing, so nothing in memory lasts from one call to the 
 no threads, files or sockets, so crates that need them, such as `tokio` and `reqwest`, do not work.
 Those that only compute or combine futures, such as `futures`, do.
 
-### Verify and set up
+### Verify
 
-Both are optional. Without them, a plugin works with any secrets and an instance is ready at once.
+When the operator adds the plugin, `verify` checks that it works with the secrets it was given. An error
+means that it can have no instances. It has the network, but no `storage` and no `managed` secrets: there
+is no instance yet.
 
 ```rust
-/// Runs when the plugin is added. An error means it cannot be used.
 async fn verify() -> Result<()> {
     github("rate_limit").await?;
     Ok(())
 }
+```
 
-/// Runs when an instance is made, first with `Step::Start`.
-async fn setup(step: Step<Answers>) -> Result<Setup> {
-    if let Step::Answers(answers) = step {
-        storage::set("greeting", &answers.greeting).await?;
-        return Ok(Setup::Done);
+### The page
+
+Each instance has a page. Your `ui` function gets what happened on it, and answers with all of what it
+shows next. The app keeps nothing for you: change what you keep in `storage`, then show what is there.
+
+```rust
+use happy_plugin::ui::{Page, UiEvent, button, column, input, text};
+
+async fn ui(event: UiEvent) -> Result<Page> {
+    if let UiEvent::Press(press) = event {
+        storage::set("city", press.input("city")).await?;
     }
-    Ok(Setup::Ask(json!({
-        "type": "card",
-        "title": "How should it greet people?",
-        "children": [{ "type": "textfield", "name": "greeting", "label": "Greeting", "required": true }],
-        "actions": [{ "type": "button", "label": "Save", "action": { "type": "submit" } }],
-    })))
+    let city: Option<String> = storage::get("city").await?;
+    let ready = city.is_some();
+    let page = column()
+        .child(text("Which city?"))
+        .child(input("city", "City").value(city.unwrap_or_default()))
+        .child(button("Save", "save"));
+    Ok(Page::new(page).ready(ready))
 }
 
 happy_plugin::plugin! {
     verify: verify,
-    setup: setup,
+    ui: ui,
     tools: { "hello" => hello },
 }
 ```
 
-- `verify` has the operator's secrets and the network, but no `storage` and no `managed` secrets: there
-  is no instance yet.
-- `setup` may ask as often as it likes: for a second step, or again with what was wrong. It runs from
-  the start when someone changes an instance's settings.
-- The form is [Gen UI](docs/abi.md#forms), as JSON.
-- Never ask for a password or a key in a form: it shows what is typed. Have the person sign in instead.
+| | |
+| --- | --- |
+| `column()`, `row()` | A flexbox, with `.child(…)`, `.gap(…)`, `.align(…)`, `.justify(…)` and `.wrap()`. |
+| `text("…")` | Text, as it is. |
+| `image("images/qr.png", "What it shows")` | An image, as it is: one the manifest lists, or a PNG you made, as a `data:` URL. |
+| `button("Label", "action")` | Gives you a `Press` with its action and what is in every input. |
+| `input("name", "Label")` | A line of text, with `.value(…)`, `.placeholder(…)` and `.secret()`. |
+
+- `UiEvent::Open` comes whenever someone opens the page, so change nothing then.
+- `.ready(true)` says that the instance's tools can be used now. You may take it back, such as when
+  someone signs out.
+- For a password or a key, use `input(…).secret()`. Keep it as a `managed` secret, never in `storage`,
+  and never show it again.
+- Without a `ui`, an instance has no page and is ready at once.
 
 ### Sign in with OAuth
 
-`setup` can also send the person to a page, with `Setup::Redirect(url)`, and go on with what the page
-sends back, `Step::Returned(parameters)`. For OAuth 2, `oauth::Provider` does the rest:
+`Page::redirect(url)` sends the person to another page, on a domain the manifest's `network` allows. What
+that sends back comes as `UiEvent::Returned(parameters)`. For OAuth 2, `oauth::Provider` does the rest:
 
 ```rust
-async fn setup(step: Step) -> Result<Setup> {
+async fn ui(event: UiEvent) -> Result<Page> {
     let provider = provider().await?; // its URLs, scope, client ID and secret
-    match step {
-        Step::Returned(parameters) => provider.finish(&parameters).await,
-        _ => provider.sign_in().await,
+    match event {
+        UiEvent::Press(press) if press.action == "sign_in" => {
+            let page = Page::new(text("Sign in on the page that opens."));
+            return Ok(page.redirect(provider.sign_in().await?));
+        }
+        UiEvent::Returned(parameters) => provider.finish(&parameters).await?,
+        _ => {}
     }
-}
-
-async fn who_am_i(_: Nothing) -> Result<Person> {
-    let token = provider().await?.access_token().await?; // refreshed when it has to be
-    …
+    Ok(if provider.signed_in().await? {
+        Page::new(text("You are signed in.")).ready(true)
+    } else {
+        Page::new(button("Sign in", "sign_in"))
+    })
 }
 ```
 
-The client ID and secret are the operator's, who registers the app with the service. The tokens are the
-instance's managed secrets. The page must be on a domain the manifest's `network` allows.
+After that, `provider.access_token()` gives your tools a token, refreshed when it has to be. The client ID
+and secret are the operator's, who registers the app with the service. The tokens are the instance's
+managed secrets.
 
 [`examples/oauth`](examples/oauth) signs in to a public demo server, as `bob` with the password `bob`:
 
@@ -149,7 +172,7 @@ instance's managed secrets. The page must be on a domain the manifest's `network
 cd examples/oauth
 export PLUGIN_SECRET_CLIENT_ID=interactive.confidential PLUGIN_SECRET_CLIENT_SECRET=secret
 happy-plugin build
-happy-plugin setup .          # gives a page to open, and waits for you
+happy-plugin ui               # open its page, and sign in
 happy-plugin run . who_am_i
 ```
 
@@ -160,7 +183,7 @@ There are two kinds:
 - **The operator's:** what the plugin needs to work at all, such as an API key. The manifest lists them
   under `secrets`. They are given once, when the plugin is added, and are the same for every instance.
   The plugin only reads them.
-- **Managed:** the plugin's own, such as a session or OAuth tokens it got itself. It reads and writes
+- **Managed:** the plugin's own, such as OAuth tokens it got itself or a key someone put in its page. It reads and writes
   them under any name, without listing them. Each instance has its own, which the app keeps as secrets,
   apart from `storage`.
 
@@ -184,9 +207,10 @@ to a plugin you trust with it.
 ## The manifest
 
 See [`examples/hello/plugin.json`](examples/hello/plugin.json). All of it is required except
-`screenshots`, `network` and `secrets`.
+`screenshots`, `images`, `network` and `secrets`.
 
 - **`icon`** is a square PNG, 128 to 1024 pixels wide. `screenshots` are up to 8 PNGs.
+- **`images`** are up to 32 more PNGs, for the page.
 - **`network`** says where it may send requests. Without it, nowhere.
   - `{"domains": ["api.example.com"]}`: these domains, each exactly, without wildcards.
   - `"unrestricted"`: any domain on the internet. An operator should see this before adding the plugin.
@@ -200,23 +224,18 @@ See [`examples/hello/plugin.json`](examples/hello/plugin.json). All of it is req
 ## Run plugins in your app
 
 ```rust
-use happy_plugin_runner::{Bundle, Limits, Plugin, Setup, Step, returned};
+use happy_plugin_runner::{Bundle, Limits, Plugin, ui::UiEvent};
 
 // When it is added, with the operator's secrets.
 let bundle = Bundle::open("path/to/dist".as_ref())?;
 let plugin = Plugin::new(&bundle, Limits::default())?;
 plugin.verify(&host).await?;
 
-// For each instance, until it is done.
-let mut step = Step::Start;
-loop {
-    step = match plugin.setup(step, &instance).await? {
-        Setup::Ask(form) => Step::Answers(show(form).await),
-        Setup::Redirect { url, state } => returned(&open(url).await, &state)?,
-        Setup::Done => break,
-    };
-}
+// An instance's page. Show `page.ui`, and when a button is pressed, do this again with
+// `UiEvent::Press`.
+let page = plugin.ui(UiEvent::Open, &instance).await?;
 
+// Once `page.ready`.
 let result = plugin.call("hello", json!({ "name": "Ada" }), &instance).await?;
 ```
 
@@ -231,13 +250,16 @@ millisecond.
 The sandbox is the [wasmi](https://github.com/wasmi-labs/wasmi) interpreter. It limits each call's
 memory, CPU, time, message sizes and requests. Some things are left to your app:
 
-- Make no instance of a plugin that was not verified, and call no tool of an instance that is not set
-  up. Verify again when the secrets or the plugin's version change.
-- To offer sign-ins, give `Host::redirect_uri` an address of your app. Keep a redirect's `state` with the
+- Make no instance of a plugin that was not verified, and call no tool of an instance that is not
+  ready. Verify again when the secrets or the plugin's version change.
+- To offer sign-ins, give `Host::redirect_uri` an address of your app. When a page has a `redirect`, open
+  its `url` and keep its `state` with the
   instance and the person it is for. When a browser comes back, go on only if the same person is signed
   in to your app, only with that `state`, and only once. `returned` checks the `state` itself. Say which
   plugin sends them where before they leave.
-- Check a form before showing it, and say which plugin asks: a plugin may write anything in it.
+- Draw the page. The runner checked it: it has only the five parts above, within limits. Still say which
+  plugin it is from, since a plugin may write anything in it. Never keep or log what is in a secret
+  input.
 - Check a tool's input against its schema, if you need more than the plugin's own checks.
 - Refuse to connect to private addresses, which a domain may resolve to: any plugin with an
   unrestricted network could otherwise reach yours. `is_public` tells them apart, and the included

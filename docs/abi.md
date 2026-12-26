@@ -25,19 +25,11 @@ The host instantiates the module anew and gives it one first event, which says w
 | First event | When | `result` if it went well |
 | --- | --- | --- |
 | `{"type": "verify"}` | The plugin was added, and its secrets are given. | Anything. An error means it cannot have instances. |
-| `{"type": "setup", "step"}` | An instance is made or changed. | `"done"`, `{"ask": <form>}` or `{"redirect": "<url>"}`. |
+| `{"type": "ui", "event"}` | Something happened on an instance's page. | The [page](#pages) to show. |
 | `{"type": "tool", "name", "input"}` | A tool is called. | The tool's result. |
 
-`step` is `"start"` at first. After an `ask`, the host shows the form and starts another `setup` call
-with `{"answers": {…}}`. After a `redirect`, it sends the person to that page and starts another when they
-are back, with `{"returned": {…}}`: the query parameters they came back with, each a text.
-
-The page is an `https://` URL that the manifest's `network` allows. The host adds the parameters
-`redirect_uri` and `state` to it, which the plugin must not set, and checks and removes the `state` that
-comes back. Any first event has the same `redirect_uri` as a field, unless the host has none, since OAuth
-wants it again with the code.
-
-For example:
+Any first event also has a `redirect_uri`, unless the host has none: where [redirects](#redirects) come
+back to. For example:
 
 ```json
 { "type": "tool", "now": 1767225600000, "name": "hello", "input": { "name": "Ada" } }
@@ -73,38 +65,58 @@ Unix epoch.
 - `cancel` lists requests whose answer is no longer wanted. What they did may already be done. An `id`
   the host does not know is ignored.
 
-## Forms
+## Pages
 
-A form is a Gen UI card, a JSON object with inputs as `children` and a button that submits it:
+An `event` is one of:
+
+| | |
+| --- | --- |
+| `"open"` | Someone opened the page. |
+| `{"press": {"action", "inputs": {"name": "text"}}}` | Someone pressed the button with that `action`. `inputs` has the text in each input. |
+| `{"returned": {"name": "text"}}` | Someone is back from a redirect, with these query parameters. |
+
+The `result` is the whole page:
 
 ```json
 {
-  "type": "card",
-  "title": "Which city?",
-  "children": [
-    { "type": "textfield", "name": "city", "label": "City", "required": true },
-    { "type": "toggle", "name": "alerts", "label": "Warn of storms" },
-    { "type": "select", "name": "units", "label": "Units", "options": [
-      { "value": "metric", "label": "Metric" }, { "value": "imperial", "label": "Imperial" }
-    ] }
-  ],
-  "actions": [{ "type": "button", "label": "Save", "action": { "type": "submit" } }]
+  "ui": {
+    "type": "flex",
+    "gap": 12,
+    "children": [
+      { "type": "text", "text": "Which city?" },
+      { "type": "input", "name": "city", "label": "City", "value": "Lisbon" },
+      { "type": "button", "label": "Save", "action": "save" }
+    ]
+  },
+  "ready": true
 }
 ```
 
-The answers are an object by the inputs' names:
+`ready` is whether the instance's tools can be used now, and `false` unless given. The host keeps no state
+but shows each page in place of the last.
 
-```json
-{ "city": "Lisbon", "alerts": true, "units": { "selected": ["metric"], "other": null } }
-```
+| Part | Fields | Optional |
+| --- | --- | --- |
+| `flex` | `children` | `direction`: `column` or `row`. `gap`: 0 to 64 points. `align`: `stretch`, `start`, `center` or `end`. `justify`: `start`, `center`, `end` or `space_between`. `wrap`: `true` or `false`. The first of each is the default, and `wrap` is `false`. |
+| `text` | `text`, shown as it is | |
+| `image` | `src`, `alt` | |
+| `button` | `label`, `action` | |
+| `input` | `name`, `label` | `value`, `placeholder`. `secret`: `true` hides what is typed, and allows no `value`. |
 
-- A `name` is a lowercase letter, then up to 63 lowercase letters, digits and underscores.
-- A text field left empty is `null`. Its `default` is what it starts with, and its `kind` is `text`,
-  `multiline`, `email`, `url`, `number` or `date`.
-- A button may add fixed answers, to tell several apart:
-  `{"type": "submit", "values": {"next": "skip"}}`.
+- An image's `src` is a path the manifest lists or `data:image/png;base64,…`. It is shown in its own size,
+  or smaller where it does not fit.
+- An input's `name` is a lowercase letter, then up to 63 lowercase letters, digits and underscores, once in
+  the page.
+- A page has at most 200 parts, at most 8 inside each other. A text or value is at most 10,000 bytes, a
+  label, `alt` or placeholder 200, and an action 1,000.
 
-The runner checks only that a form is an object. What it may contain is up to the app that shows it.
+Any other field or part makes the page invalid, which is an error.
+
+### Redirects
+
+A page with `"redirect": "<url>"` sends the person to that URL: `https://`, and allowed by the manifest's
+`network`. The host adds the parameters `redirect_uri` and `state` to it, which the plugin must not set.
+When the person is back, the host checks and removes `state`, and gives the plugin the rest as `returned`.
 
 ## Requests
 
