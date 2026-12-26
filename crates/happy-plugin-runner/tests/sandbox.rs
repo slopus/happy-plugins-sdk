@@ -7,12 +7,14 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use futures_util::future::{join_all, select};
 use happy_plugin_runner::{
     Bundle, CallError, DevHost, FetchRequest, FetchResponse, Host, Instance, Limits, Network,
-    Plugin, Setup, Swap,
+    Plugin, Setup, Step, Swap, returned,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedMutexGuard, Semaphore};
 
 struct TestHost {
@@ -63,7 +65,42 @@ fn session_api(path: &str) -> Value {
     }
 }
 
+/// What the OAuth example's service answers. It knows the client secret `given`, the code `c1` and
+/// the refresh token `r1`.
+fn oauth_api(path: &str, request: &FetchRequest) -> (u16, Value) {
+    if path == "userinfo" {
+        let (_, token) = &request.headers[0];
+        return (200, json!({"name": token, "sub": "1"}));
+    }
+    let form = form(request.body.as_deref().unwrap());
+    let get = |name: &str| form.get(name).map_or("", String::as_str);
+    if (get("client_id"), get("client_secret")) != ("given", "given") {
+        return (400, json!({"error": "invalid_client"}));
+    }
+    let token = |access: &str| json!({"access_token": access, "expires_in": 3600});
+    match (get("grant_type"), get("code"), get("refresh_token")) {
+        ("authorization_code", "c1", "") => {
+            assert_eq!(get("redirect_uri"), BACK);
+            let mut tokens = token("a1");
+            tokens["refresh_token"] = json!("r1");
+            (200, tokens)
+        }
+        ("refresh_token", "", "r1") => (200, token("a2")),
+        _ => (400, json!({"error": "invalid_grant"})),
+    }
+}
+
+fn form(text: &str) -> BTreeMap<String, String> {
+    let pairs = url::form_urlencoded::parse(text.as_bytes());
+    pairs.map(|(n, v)| (n.into(), v.into())).collect()
+}
+
+const BACK: &str = "https://app.example/back";
+
 impl Host for TestHost {
+    fn redirect_uri(&self) -> Option<String> {
+        Some(BACK.into())
+    }
     async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, String> {
         if let Some(path) = request.url.strip_prefix("https://dummyjson.com/auth/") {
             let body = session_api(path).to_string();
@@ -74,6 +111,18 @@ impl Host for TestHost {
                 status: 200,
                 headers: vec![],
                 body,
+            });
+        }
+        if let Some(path) = request
+            .url
+            .strip_prefix("https://demo.duendesoftware.com/connect/")
+        {
+            let (status, body) = oauth_api(path, &request);
+            self.fetched.lock().unwrap().push(request);
+            return Ok(FetchResponse {
+                status,
+                headers: vec![],
+                body: body.to_string(),
             });
         }
         if request.url == "https://api.github.com/rate_limit" {
@@ -175,6 +224,11 @@ fn example() -> &'static Bundle {
 fn session() -> Plugin {
     static BUNDLE: OnceLock<Bundle> = OnceLock::new();
     Plugin::new(BUNDLE.get_or_init(|| build("session")), Limits::default()).unwrap()
+}
+
+fn oauth() -> Plugin {
+    static BUNDLE: OnceLock<Bundle> = OnceLock::new();
+    Plugin::new(BUNDLE.get_or_init(|| build("oauth")), Limits::default()).unwrap()
 }
 
 fn hello() -> Plugin {
@@ -319,7 +373,7 @@ async fn verifying_has_no_storage_and_no_managed_secrets() {
     assert!(host.storage.lock().unwrap().is_empty());
     assert!(host.managed.lock().unwrap().is_empty());
     // The same requests of an instance do succeed.
-    let set_up = plugin.setup(None, &host).await;
+    let set_up = plugin.setup(Step::Start, &host).await;
     assert!(matches!(set_up, Err(CallError::Stopped(why)) if why.contains("panicked")));
 }
 
@@ -327,18 +381,23 @@ async fn verifying_has_no_storage_and_no_managed_secrets() {
 async fn sets_up_each_instance_by_its_answers() {
     let (plugin, ada, bob) = (hello(), TestHost::default(), TestHost::default());
     for (host, greeting) in [(&ada, "Hi"), (&bob, "Yo")] {
-        let Ok(Setup::Ask(form)) = plugin.setup(None, host).await else {
+        let Ok(Setup::Ask(form)) = plugin.setup(Step::Start, host).await else {
             panic!("no form");
         };
         assert_eq!(form["children"][0]["name"], "greeting");
         assert_eq!(form["children"][0]["default"], "Hello");
         // Left empty: it asks again.
-        let empty = plugin.setup(Some(json!({"greeting": null})), host).await;
+        let empty = plugin
+            .setup(Step::Answers(json!({"greeting": null})), host)
+            .await;
         assert_eq!(empty, Ok(Setup::Ask(form)));
         let answers = json!({"greeting": greeting});
-        assert_eq!(plugin.setup(Some(answers), host).await, Ok(Setup::Done));
+        assert_eq!(
+            plugin.setup(Step::Answers(answers), host).await,
+            Ok(Setup::Done)
+        );
         // Once more shows what it is.
-        let again = plugin.setup(None, host).await;
+        let again = plugin.setup(Step::Start, host).await;
         assert!(matches!(again, Ok(Setup::Ask(f)) if f["children"][0]["default"] == greeting));
     }
     for (host, expected) in [(&ada, "Hi, Eve!"), (&bob, "Yo, Eve!")] {
@@ -346,11 +405,65 @@ async fn sets_up_each_instance_by_its_answers() {
         assert_eq!(result.unwrap()["greeting"], expected);
     }
 
-    let wrong = plugin.setup(Some(json!({"greeting": 1})), &ada).await;
+    let wrong = plugin
+        .setup(Step::Answers(json!({"greeting": 1})), &ada)
+        .await;
     assert!(matches!(wrong, Err(CallError::Failed(_))));
     // One that asks nothing is ready at once.
-    let nothing = session().setup(None, &TestHost::default()).await;
+    let nothing = session().setup(Step::Start, &TestHost::default()).await;
     assert_eq!(nothing, Ok(Setup::Done));
+}
+
+#[tokio::test]
+async fn signs_an_instance_in_with_oauth() {
+    let (plugin, host) = (oauth(), TestHost::signed_up());
+    assert_eq!(plugin.verify(&host).await, Ok(()));
+    let bad = TestHost {
+        token: Some("wrong".into()),
+        ..TestHost::default()
+    };
+    let bad = plugin.verify(&bad).await;
+    assert!(matches!(bad, Err(CallError::Failed(why)) if why.contains("invalid_client")));
+
+    let Ok(Setup::Redirect { url, state }) = plugin.setup(Step::Start, &host).await else {
+        panic!("no redirect");
+    };
+    let sent = form(url.split_once('?').unwrap().1);
+    assert_eq!((&*sent["redirect_uri"], &*sent["state"]), (BACK, &*state));
+    let step = returned(&format!("code=c1&state={state}"), &state).unwrap();
+    assert_eq!(plugin.setup(step.clone(), &host).await, Ok(Setup::Done));
+
+    // The code went with what the page's challenge was made from.
+    let body = host.fetched.lock().unwrap().last().unwrap().body.clone();
+    let verifier = form(&body.unwrap())["code_verifier"].clone();
+    let challenge = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(verifier));
+    assert_eq!(sent["code_challenge"], challenge);
+    // Which works once.
+    let again = plugin.setup(step, &host).await;
+    assert!(matches!(again, Err(CallError::Failed(why)) if why.contains("No sign-in")));
+
+    let who = || plugin.call("who_am_i", json!({}), &host);
+    assert_eq!(who().await, Ok(json!({"name": "Bearer a1"})));
+    // Expired: refreshed once, and the refresh token stays.
+    let old = json!({"access_token": "a1", "refresh_token": "r1", "expires_at": 1}).to_string();
+    (host.managed.lock().unwrap()).insert("oauth.tokens".into(), old);
+    let before = host.count("token");
+    for result in join_all((0..20).map(|_| who())).await {
+        assert_eq!(result, Ok(json!({"name": "Bearer a2"})));
+    }
+    assert_eq!(host.count("token"), before + 1);
+    assert!(host.managed.lock().unwrap()["oauth.tokens"].contains("r1"));
+    assert!(host.storage.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_declined_sign_in_sets_nothing_up() {
+    let (plugin, host) = (oauth(), TestHost::signed_up());
+    let step = returned("error=access_denied&state=s", "s").unwrap();
+    let declined = plugin.setup(step, &host).await;
+    assert!(matches!(declined, Err(CallError::Failed(why)) if why.contains("access_denied")));
+    let call = plugin.call("who_am_i", json!({}), &host).await;
+    assert!(matches!(call, Err(CallError::Failed(why)) if why.contains("Sign in again")));
 }
 
 #[tokio::test]
@@ -361,7 +474,7 @@ async fn refuses_a_setup_that_is_not_one() {
     ] {
         let output = json!({"result": {"ok": answer}}).to_string();
         let plugin = module(ALLOC, &format!("(i64.const {})", output.len()), &output);
-        let set_up = plugin.setup(None, &TestHost::default()).await;
+        let set_up = plugin.setup(Step::Start, &TestHost::default()).await;
         assert_eq!(set_up, Err(CallError::Stopped(why.into())));
     }
 }

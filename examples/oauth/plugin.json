@@ -1,0 +1,21 @@
+{
+  "manifest_version": 1,
+  "id": "oauth",
+  "name": "OAuth",
+  "version": "0.1.0",
+  "description": "Signs each instance in to the demo server at demo.duendesoftware.com.",
+  "icon": "images/icon.png",
+  "network": { "domains": ["demo.duendesoftware.com"] },
+  "secrets": [
+    { "name": "CLIENT_ID", "description": "The app's ID: `interactive.confidential` for the demo." },
+    { "name": "CLIENT_SECRET", "description": "The app's secret: `secret` for the demo." }
+  ],
+  "tools": [
+    {
+      "name": "who_am_i",
+      "description": "The name of the person who signed in.",
+      "effect": "read",
+      "parameters": { "type": "object", "properties": {} }
+    }
+  ]
+}

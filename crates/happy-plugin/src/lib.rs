@@ -34,6 +34,7 @@
 //! crate. There are no threads.
 
 pub mod http;
+pub mod oauth;
 pub mod protocol;
 #[doc(hidden)]
 pub mod rt;
@@ -43,7 +44,7 @@ pub use serde;
 pub use serde_json::{self, Value, json};
 
 use protocol::Operation;
-pub use protocol::Setup;
+pub use protocol::{Setup, Step};
 
 /// Why a tool failed: a message for whoever called it. `?` makes one from any error.
 #[derive(Debug)]
@@ -75,6 +76,11 @@ impl<E: std::error::Error> From<E> for Error {
 /// [`managed`].
 pub async fn secret(name: &str) -> Result<String> {
     rt::host(Operation::Secret { name: name.into() }).await
+}
+
+/// 256 random bits, as 64 hexadecimal digits, that nobody can guess.
+pub async fn random() -> Result<String> {
+    rt::host(Operation::Random).await
 }
 
 /// The time in milliseconds since the Unix epoch, as of the last thing the plugin waited for.
@@ -204,9 +210,9 @@ pub mod storage {
 /// Exports the plugin: its `tools`, and optionally what runs before them.
 ///
 /// ```
-/// # use happy_plugin::{Result, Setup, Value};
+/// # use happy_plugin::{Result, Setup, Step, Value};
 /// # async fn verify() -> Result<()> { Ok(()) }
-/// # async fn setup(_: Option<Value>) -> Result<Setup> { Ok(Setup::Done) }
+/// # async fn setup(_: Step) -> Result<Setup> { Ok(Setup::Done) }
 /// # async fn hello(_: Value) -> Result<()> { Ok(()) }
 /// happy_plugin::plugin! {
 ///     verify: verify,
@@ -219,10 +225,11 @@ pub mod storage {
 /// - `verify` is an `async fn() -> Result<()>` that runs when the plugin is added, before it has any
 ///   instance. It checks that the plugin works with the secrets it was given: an error means that no
 ///   instance can be made. It has no [`storage`] and no [`managed`] secrets.
-/// - `setup` is an `async fn(Option<Answers>) -> Result<Setup>` that makes an instance ready. It
-///   first gets `None`, and answers [`Setup::Done`] or a form to show, [`Setup::Ask`]. It then gets
-///   the form's answers, keeps what it needs in [`storage`], and answers the same way again.
-///   Setting up an instance once more starts with `None`, too.
+/// - `setup` is an `async fn(Step<Answers>) -> Result<Setup>` that makes an instance ready. It first
+///   gets [`Step::Start`], and answers [`Setup::Done`], a form to show ([`Setup::Ask`]) or a page to
+///   send the person to ([`Setup::Redirect`]). It then gets the answers or what the page sent back,
+///   keeps what it needs in [`storage`], and answers the same way again. For a sign-in, see
+///   [`oauth`]. Setting up an instance once more starts from the start, too.
 /// - `tools` has each name in `plugin.json` with the `async fn` that runs it, which takes one
 ///   deserializable input and returns [`Result`] of something serializable.
 #[macro_export]
@@ -245,7 +252,7 @@ macro_rules! plugin {
             let event = unsafe { $crate::rt::take(ptr, len) };
             $crate::rt::step(&event, |call| match call {
                 $(EventKind::Verify => $crate::rt::verify($verify),)?
-                $(EventKind::Setup { answers } => $crate::rt::setup($setup, answers),)?
+                $(EventKind::Setup { step } => $crate::rt::setup($setup, step),)?
                 $(EventKind::Tool { name, input } if name == $name => $crate::rt::run($run, input),)+
                 call => $crate::rt::missing(call),
             })

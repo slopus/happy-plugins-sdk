@@ -1,4 +1,4 @@
-use happy_plugin::{Result, Setup, http, json, secret, storage, try_join_all};
+use happy_plugin::{Result, Setup, Step, http, json, secret, storage, try_join_all};
 use serde::{Deserialize, Serialize};
 
 /// Runs when the plugin is added: does the token work, if there is one?
@@ -15,8 +15,11 @@ struct Answers {
 }
 
 /// Runs when an instance is made: asks for its greeting until it gets one.
-async fn setup(answers: Option<Answers>) -> Result<Setup> {
-    if let Some(greeting) = answers.and_then(|a| a.greeting) {
+async fn setup(step: Step<Answers>) -> Result<Setup> {
+    if let Step::Answers(Answers {
+        greeting: Some(greeting),
+    }) = step
+    {
         storage::set("greeting", greeting.trim()).await?;
         return Ok(Setup::Done);
     }

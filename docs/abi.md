@@ -25,11 +25,19 @@ The host instantiates the module anew and gives it one first event, which says w
 | First event | When | `result` if it went well |
 | --- | --- | --- |
 | `{"type": "verify"}` | The plugin was added, and its secrets are given. | Anything. An error means it cannot have instances. |
-| `{"type": "setup", "answers"}` | An instance is made or changed. | `"done"`, or `{"ask": <form>}`. |
+| `{"type": "setup", "step"}` | An instance is made or changed. | `"done"`, `{"ask": <form>}` or `{"redirect": "<url>"}`. |
 | `{"type": "tool", "name", "input"}` | A tool is called. | The tool's result. |
 
-`answers` is `null` at first. After an `ask`, the host shows the form and starts another `setup` call
-with its answers. For example:
+`step` is `"start"` at first. After an `ask`, the host shows the form and starts another `setup` call
+with `{"answers": {…}}`. After a `redirect`, it sends the person to that page and starts another when they
+are back, with `{"returned": {…}}`: the query parameters they came back with, each a text.
+
+The page is an `https://` URL that the manifest's `network` allows. The host adds the parameters
+`redirect_uri` and `state` to it, which the plugin must not set, and checks and removes the `state` that
+comes back. Any first event has the same `redirect_uri` as a field, unless the host has none, since OAuth
+wants it again with the code.
+
+For example:
 
 ```json
 { "type": "tool", "now": 1767225600000, "name": "hello", "input": { "name": "Ada" } }
@@ -103,6 +111,7 @@ The runner checks only that a form is an object. What it may contain is up to th
 | Request | `ok` |
 | --- | --- |
 | `{"op": "fetch", "method", "url", "headers": [["name", "value"]], "body": "text"}` | `{"status", "headers", "body"}` |
+| `{"op": "random"}` | 32 random bytes, as 64 hexadecimal digits |
 | `{"op": "secret", "name"}` | the value |
 | `{"op": "managed_get", "name"}` | the value, or `null` |
 | `{"op": "managed_set", "name", "value"}` | `null` |

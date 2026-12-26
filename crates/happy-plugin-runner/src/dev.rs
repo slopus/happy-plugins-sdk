@@ -19,6 +19,7 @@ pub struct DevHost {
     client: reqwest::Client,
     storage: File,
     managed: File,
+    redirect_uri: Option<String>,
     locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -81,8 +82,15 @@ impl DevHost {
             client,
             storage: file("storage.json"),
             managed: file("secrets.json"),
+            redirect_uri: None,
             locks: Mutex::default(),
         })
+    }
+
+    /// Where sign-in pages send people back to.
+    pub fn with_redirect_uri(mut self, uri: impl Into<String>) -> Self {
+        self.redirect_uri = Some(uri.into());
+        self
     }
 }
 
@@ -141,6 +149,10 @@ impl Host for DevHost {
     async fn secret(&self, name: &str) -> Result<Option<String>, String> {
         // The prefix keeps a manifest from naming any other variable, such as a cloud key.
         Ok(std::env::var(format!("PLUGIN_SECRET_{name}")).ok())
+    }
+
+    fn redirect_uri(&self) -> Option<String> {
+        self.redirect_uri.clone()
     }
 
     fn log(&self, message: &str) {

@@ -19,8 +19,8 @@ It comes into use in two steps:
 1. **The operator adds it**, once: gives it the secrets its manifest lists. The plugin's own code then
    verifies that it works with them. Nobody is asked anything else, and nobody can make an instance
    until it succeeds.
-2. **Anyone makes an instance**: the plugin returns a form to show, gets the answers, and says when it
-   is ready. Each instance has its own settings, storage and sessions.
+2. **Anyone makes an instance**: the plugin returns a form to show or a page to sign in on, gets what
+   came of it, and says when it is ready. Each instance has its own settings, storage and sessions.
 
 > Early days: the manifest and the interface may still change before 1.0.
 
@@ -74,7 +74,8 @@ happy_plugin::plugin! {
 | `storage::get`, `set`, `delete` | The instance's JSON values, which outlive a call. |
 | `storage::update` | Changes a value without losing changes made at the same time. |
 | `join_all`, `try_join_all` | Do several things at once. |
-| `now_ms()`, `log("…")` | The time, and the plugin's log. |
+| `oauth::Provider` | Signs a person in to another service. |
+| `now_ms()`, `random()`, `log("…")` | The time, 256 random bits, and the plugin's log. |
 
 Every call starts from nothing, so nothing in memory lasts from one call to the next. There are
 no threads, files or sockets, so crates that need them, such as `tokio` and `reqwest`, do not work.
@@ -91,9 +92,9 @@ async fn verify() -> Result<()> {
     Ok(())
 }
 
-/// Runs when an instance is made, first without answers.
-async fn setup(answers: Option<Answers>) -> Result<Setup> {
-    if let Some(answers) = answers {
+/// Runs when an instance is made, first with `Step::Start`.
+async fn setup(step: Step<Answers>) -> Result<Setup> {
+    if let Step::Answers(answers) = step {
         storage::set("greeting", &answers.greeting).await?;
         return Ok(Setup::Done);
     }
@@ -117,7 +118,40 @@ happy_plugin::plugin! {
 - `setup` may ask as often as it likes: for a second step, or again with what was wrong. It runs from
   the start when someone changes an instance's settings.
 - The form is [Gen UI](docs/abi.md#forms), as JSON.
-- Never ask for a password or a key in a form: it shows what is typed.
+- Never ask for a password or a key in a form: it shows what is typed. Have the person sign in instead.
+
+### Sign in with OAuth
+
+`setup` can also send the person to a page, with `Setup::Redirect(url)`, and go on with what the page
+sends back, `Step::Returned(parameters)`. For OAuth 2, `oauth::Provider` does the rest:
+
+```rust
+async fn setup(step: Step) -> Result<Setup> {
+    let provider = provider().await?; // its URLs, scope, client ID and secret
+    match step {
+        Step::Returned(parameters) => provider.finish(&parameters).await,
+        _ => provider.sign_in().await,
+    }
+}
+
+async fn who_am_i(_: Nothing) -> Result<Person> {
+    let token = provider().await?.access_token().await?; // refreshed when it has to be
+    …
+}
+```
+
+The client ID and secret are the operator's, who registers the app with the service. The tokens are the
+instance's managed secrets. The page must be on a domain the manifest's `network` allows.
+
+[`examples/oauth`](examples/oauth) signs in to a public demo server, as `bob` with the password `bob`:
+
+```sh
+cd examples/oauth
+export PLUGIN_SECRET_CLIENT_ID=interactive.confidential PLUGIN_SECRET_CLIENT_SECRET=secret
+happy-plugin build
+happy-plugin setup .          # gives a page to open, and waits for you
+happy-plugin run . who_am_i
+```
 
 ### Secrets
 
@@ -166,17 +200,21 @@ See [`examples/hello/plugin.json`](examples/hello/plugin.json). All of it is req
 ## Run plugins in your app
 
 ```rust
-use happy_plugin_runner::{Bundle, Limits, Plugin, Setup};
+use happy_plugin_runner::{Bundle, Limits, Plugin, Setup, Step, returned};
 
 // When it is added, with the operator's secrets.
 let bundle = Bundle::open("path/to/dist".as_ref())?;
 let plugin = Plugin::new(&bundle, Limits::default())?;
 plugin.verify(&host).await?;
 
-// For each instance, until it is `Setup::Done`.
-let mut answers = None;
-while let Setup::Ask(form) = plugin.setup(answers, &instance).await? {
-    answers = Some(show(form).await);
+// For each instance, until it is done.
+let mut step = Step::Start;
+loop {
+    step = match plugin.setup(step, &instance).await? {
+        Setup::Ask(form) => Step::Answers(show(form).await),
+        Setup::Redirect { url, state } => returned(&open(url).await, &state)?,
+        Setup::Done => break,
+    };
 }
 
 let result = plugin.call("hello", json!({ "name": "Ada" }), &instance).await?;
@@ -195,6 +233,10 @@ memory, CPU, time, message sizes and requests. Some things are left to your app:
 
 - Make no instance of a plugin that was not verified, and call no tool of an instance that is not set
   up. Verify again when the secrets or the plugin's version change.
+- To offer sign-ins, give `Host::redirect_uri` an address of your app. Keep a redirect's `state` with the
+  instance and the person it is for. When a browser comes back, go on only if the same person is signed
+  in to your app, only with that `state`, and only once. `returned` checks the `state` itself. Say which
+  plugin sends them where before they leave.
 - Check a form before showing it, and say which plugin asks: a plugin may write anything in it.
 - Check a tool's input against its schema, if you need more than the plugin's own checks.
 - Refuse to connect to private addresses, which a domain may resolve to: any plugin with an

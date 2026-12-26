@@ -14,7 +14,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use crate::protocol::{Event, EventKind, Operation, Output, Reply, Request, Setup};
+use crate::protocol::{Event, EventKind, Operation, Output, Reply, Request, Setup, Step};
 use crate::{Error, Result};
 
 pub type Task = Pin<Box<dyn Future<Output = Result<Value>>>>;
@@ -27,6 +27,7 @@ enum Waiting {
 #[derive(Default)]
 struct Runtime {
     now: u64,
+    redirect_uri: Option<String>,
     last_id: u32,
     waiting: BTreeMap<u32, Waiting>,
     output: Output,
@@ -45,6 +46,10 @@ fn runtime<T>(with: impl FnOnce(&mut Runtime) -> T) -> T {
 
 pub fn now() -> u64 {
     runtime(|rt| rt.now)
+}
+
+pub fn redirect_uri() -> Option<String> {
+    runtime(|rt| rt.redirect_uri.clone())
 }
 
 pub fn log(message: String) {
@@ -131,12 +136,19 @@ where
     Box::pin(async move { verify().await.map(|()| Value::Null) })
 }
 
-pub fn setup<I, F>(setup: impl FnOnce(Option<I>) -> F + 'static, answers: Option<Value>) -> Task
+pub fn setup<I, F>(setup: impl FnOnce(Step<I>) -> F + 'static, step: Step) -> Task
 where
     I: DeserializeOwned,
     F: Future<Output = Result<Setup>>,
 {
-    run(setup, answers.unwrap_or_default())
+    Box::pin(async move {
+        let step = match step {
+            Step::Start => Step::Start,
+            Step::Answers(answers) => Step::Answers(parse(answers)?),
+            Step::Returned(parameters) => Step::Returned(parameters),
+        };
+        Ok(serde_json::to_value(setup(step).await?)?)
+    })
 }
 
 pub fn run<I, O, F>(tool: impl FnOnce(I) -> F + 'static, input: Value) -> Task
@@ -145,11 +157,11 @@ where
     O: Serialize,
     F: Future<Output = Result<O>>,
 {
-    Box::pin(async move {
-        let input = serde_json::from_value(input)
-            .map_err(|e| Error::new(format!("The input is not valid: {e}.")))?;
-        Ok(serde_json::to_value(tool(input).await?)?)
-    })
+    Box::pin(async move { Ok(serde_json::to_value(tool(parse(input)?).await?)?) })
+}
+
+fn parse<I: DeserializeOwned>(input: Value) -> Result<I> {
+    serde_json::from_value(input).map_err(|e| Error::new(format!("The input is not valid: {e}.")))
 }
 
 /// For what the plugin does not define.
@@ -179,7 +191,10 @@ pub unsafe fn take(ptr: *mut u8, len: u32) -> Box<[u8]> {
 /// Handles one event, and answers where the output is: address and length.
 pub fn step(event: &[u8], start: impl FnOnce(EventKind) -> Task) -> u64 {
     let event: Event = serde_json::from_slice(event).expect("the host sends valid events");
-    runtime(|rt| rt.now = event.now);
+    runtime(|rt| {
+        rt.now = event.now;
+        rt.redirect_uri = event.redirect_uri.or(rt.redirect_uri.take());
+    });
     match event.kind {
         EventKind::Reply { id, reply } => {
             // Woken outside `runtime`, since a waker may run any code.

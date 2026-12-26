@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -7,7 +7,8 @@ use futures_util::StreamExt;
 use futures_util::future::{AbortHandle, abortable};
 use futures_util::stream::FuturesUnordered;
 use happy_plugin::protocol::{
-    Event, EventKind, FetchRequest, FetchResponse, Operation, Output, Reply, Request, Setup, Swap,
+    Event, EventKind, FetchRequest, FetchResponse, Operation, Output, Reply, Request,
+    Setup as Asked, Step, Swap,
 };
 use serde_json::{Value, json};
 use wasmi::errors::HostError;
@@ -39,6 +40,11 @@ pub trait Host: Sync {
     ) -> impl Future<Output = Result<FetchResponse, String>> + Send;
     /// One of the manifest's `secrets`, as the operator gave it; `None` when it is not set.
     fn secret(&self, name: &str) -> impl Future<Output = Result<Option<String>, String>> + Send;
+    /// The address of your app that sign-in pages send people back to, the same every time, for the
+    /// operator to register with the service. `None` when it has none.
+    fn redirect_uri(&self) -> Option<String> {
+        None
+    }
     fn log(&self, message: &str);
 }
 
@@ -94,6 +100,9 @@ impl<H: Host> Host for NoInstance<'_, H> {
     async fn secret(&self, name: &str) -> Result<Option<String>, String> {
         self.0.secret(name).await
     }
+    fn redirect_uri(&self) -> Option<String> {
+        self.0.redirect_uri()
+    }
     fn log(&self, message: &str) {
         self.0.log(message);
     }
@@ -126,6 +135,46 @@ impl<H: Host> Instance for NoInstance<'_, H> {
     async fn storage_delete(&self, _: &str) -> Result<(), String> {
         no_instance()
     }
+}
+
+/// How far the setup of an instance is.
+#[derive(Clone, PartialEq)]
+pub enum Setup {
+    /// Show this Gen UI form, then go on with [`Step::Answers`].
+    Ask(Value),
+    /// Send the person's browser to `url`. When it comes back to [`Host::redirect_uri`], go on with
+    /// what [`returned`] makes of its query. Keep `state` until then, with the instance and the
+    /// person it was made for: go on only for the same person, and only once.
+    Redirect { url: String, state: String },
+    /// The instance is ready for use.
+    Done,
+}
+
+impl std::fmt::Debug for Setup {
+    /// Without what is private to the one setup.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ask(form) => f.debug_tuple("Ask").field(form).finish(),
+            Self::Redirect { .. } => f.write_str("Redirect { .. }"),
+            Self::Done => f.write_str("Done"),
+        }
+    }
+}
+
+/// The step that follows [`Setup::Redirect`], from the query a browser came back with
+/// (`code=…&state=…`). Fails if it does not carry `state`: then it is not from that redirect, and
+/// may be somebody else's sign-in. It holds a sign-in code, so log neither.
+pub fn returned(query: &str, state: &str) -> Result<Step, &'static str> {
+    let mut parameters = BTreeMap::new();
+    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if parameters.insert(name.into(), value.into()).is_some() {
+            return Err("a parameter is there twice");
+        }
+    }
+    if state.is_empty() || parameters.remove("state").as_deref() != Some(state) {
+        return Err("it does not belong to this setup");
+    }
+    Ok(Step::Returned(parameters))
 }
 
 /// What one call may use.
@@ -245,20 +294,20 @@ impl Plugin {
         Ok(())
     }
 
-    /// Sets up an instance. Start with no `answers`. For [`Setup::Ask`], show the form and run this
-    /// again with what the person answered, until it is [`Setup::Done`]: only then call tools. The
-    /// form comes from the plugin, so check it as you do anything you did not write.
-    pub async fn setup<I: Instance>(
-        &self,
-        answers: Option<Value>,
-        instance: &I,
-    ) -> Result<Setup, CallError> {
-        let setup = self.start(EventKind::Setup { answers }, instance).await?;
+    /// Sets up an instance. Begin with [`Step::Start`], do what the answer says and run this again
+    /// with what came of it, until it is [`Setup::Done`]: only then call tools. A form or a page comes
+    /// from the plugin, so check it as you do anything you did not write.
+    pub async fn setup<I: Instance>(&self, step: Step, instance: &I) -> Result<Setup, CallError> {
+        let setup = self.start(EventKind::Setup { step }, instance).await?;
         match serde_json::from_value(setup) {
-            Ok(Setup::Ask(form)) if !form.is_object() => {
+            Ok(Asked::Ask(form)) if !form.is_object() => {
                 Err(CallError::Stopped("its form is not an object".into()))
             }
-            Ok(setup) => Ok(setup),
+            Ok(Asked::Ask(form)) => Ok(Setup::Ask(form)),
+            Ok(Asked::Redirect(url)) => {
+                redirect(&self.manifest, &url, instance.redirect_uri()).map_err(CallError::Failed)
+            }
+            Ok(Asked::Done) => Ok(Setup::Done),
             Err(_) => Err(CallError::Stopped("its setup is not valid".into())),
         }
     }
@@ -292,6 +341,7 @@ impl Plugin {
     async fn drive<I: Instance>(&self, mut event: EventKind, host: &I) -> Result<Reply, Error> {
         let limits = &self.limits;
         let mut plugin = Running::new(&self.module, limits)?;
+        let mut redirect_uri = host.redirect_uri();
         let mut asked = 0;
         let mut last_id = 0;
         let mut queued: VecDeque<Request> = VecDeque::new();
@@ -302,7 +352,7 @@ impl Plugin {
         // enough of them would keep the lock's holder from ever finishing.
         let mut busy = 0;
         loop {
-            let output = plugin.step(event, limits).await?;
+            let output = plugin.step(event, redirect_uri.take(), limits).await?;
             asked += output.requests.len() + output.logs.len();
             if asked > limits.requests {
                 return stop("it asked the host for too much");
@@ -392,21 +442,34 @@ impl Running {
         })
     }
 
-    async fn step(&mut self, kind: EventKind, limits: &Limits) -> Result<Output, Error> {
+    async fn step(
+        &mut self,
+        kind: EventKind,
+        redirect_uri: Option<String>,
+        limits: &Limits,
+    ) -> Result<Output, Error> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = now.unwrap_or_default().as_millis() as u64;
         let id = match kind {
             EventKind::Reply { id, .. } => Some(id),
             _ => None,
         };
-        let mut event = to_json(&Event { now, kind });
+        let mut event = to_json(&Event {
+            now,
+            redirect_uri,
+            kind,
+        });
         if event.len() > limits.message_bytes {
             let Some(id) = id else {
                 return stop("its input is too large");
             };
             let reply = Reply::Error("The answer is too large.".into());
             let kind = EventKind::Reply { id, reply };
-            event = to_json(&Event { now, kind });
+            event = to_json(&Event {
+                now,
+                redirect_uri: None,
+                kind,
+            });
         }
         let len = event.len() as u32;
         let ptr = self.run(self.alloc, len).await?;
@@ -474,6 +537,7 @@ async fn answer<I: Instance>(
                 }
                 Ok(json!(host.fetch(request).await?))
             }
+            Operation::Random => Ok(json!(random()?)),
             Operation::Secret { name } => {
                 if !manifest.secrets.iter().any(|s| s.name == name) {
                     return Err(format!("The manifest declares no secret `{name}`."));
@@ -512,6 +576,31 @@ async fn answer<I: Instance>(
     };
     let reply = answer.await.map_or_else(Reply::Error, Reply::Ok);
     (reply, lock)
+}
+
+/// 256 random bits, as hexadecimal digits.
+fn random() -> Result<String, String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("No random numbers: {e}."))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The page to send a person to, which will send them back to `back` with a `state` of ours.
+fn redirect(manifest: &Manifest, url: &str, back: Option<String>) -> Result<Setup, String> {
+    let back = back.ok_or("This app has no address to come back to.")?;
+    let url = allowed_url(manifest, url)?;
+    let mut url = url::Url::parse(&url).map_err(|e| format!("The URL is not valid: {e}."))?;
+    if (url.query_pairs()).any(|(name, _)| name == "state" || name == "redirect_uri") {
+        return Err("A redirect may not set `state` or `redirect_uri`.".into());
+    }
+    let state = random()?;
+    (url.query_pairs_mut())
+        .append_pair("redirect_uri", &back)
+        .append_pair("state", &state);
+    Ok(Setup::Redirect {
+        url: url.into(),
+        state,
+    })
 }
 
 /// The URL as parsed here, so the host sends to exactly what was checked.
@@ -696,5 +785,47 @@ mod tests {
         ] {
             assert!(ask_with(&unrestricted, fetch(url)).await.is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn redirects_only_where_the_manifest_allows_and_back_here() {
+        let to = |url: &str, back: Option<&str>| redirect(&manifest(), url, back.map(Into::into));
+        let back = Some("https://app.example/back?a=b");
+        let page = "https://api.github.com/authorize?client_id=x";
+        let Ok(Setup::Redirect { url, state }) = to(page, back) else {
+            panic!("no redirect");
+        };
+        assert_eq!(state.len(), 64);
+        let uri = "https%3A%2F%2Fapp.example%2Fback%3Fa%3Db";
+        assert_eq!(url, format!("{page}&redirect_uri={uri}&state={state}"));
+        assert!(to(page, back) != Ok(Setup::Redirect { url, state }));
+
+        assert!(to(page, None).is_err());
+        for bad in [
+            "https://evil.example/",
+            "http://api.github.com/",
+            "javascript:alert(1)",
+            "https://api.github.com/?state=mine",
+            "https://api.github.com/?redirect%5Furi=https://evil.example/",
+        ] {
+            assert!(to(bad, back).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn takes_back_only_its_own_state() {
+        let step = returned("code=a%20b&state=s1&iss=x", "s1");
+        let expected = [("code", "a b"), ("iss", "x")].map(|(n, v)| (n.into(), v.into()));
+        assert_eq!(step, Ok(Step::Returned(expected.into())));
+        for query in [
+            "code=a",
+            "code=a&state=s2",
+            "state=s1&state=s1",
+            "state=s1&code=a&code=b",
+            "",
+        ] {
+            assert!(returned(query, "s1").is_err(), "{query}");
+        }
+        assert!(returned("code=a&state=", "").is_err());
     }
 }

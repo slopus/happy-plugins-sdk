@@ -1,9 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use happy_plugin_runner::{Bundle, DevHost, Limits, Network, Plugin, Setup};
+use happy_plugin_runner::{Bundle, DevHost, Limits, Network, Plugin, Setup, Step, returned};
 use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 
 /// Each call has its own stack, so Rust's default of 1 MiB would be most of a plugin's memory.
 const STACK: &str = "target.wasm32-unknown-unknown.rustflags=['-Clink-arg=-zstack-size=131072']";
@@ -19,7 +22,11 @@ Build and run plugins.
 
 DIR is the current folder unless given. Secret NAME comes from the environment variable
 PLUGIN_SECRET_NAME. PLUGIN_INSTANCE names the instance, `default` unless given. It is kept in
-DIR/.plugin/INSTANCE, its managed secrets unencrypted: keep DIR/.plugin out of version control.";
+DIR/.plugin/INSTANCE, its managed secrets unencrypted: keep DIR/.plugin out of version control.
+
+To sign in somewhere, `setup` gives a page to open and waits until it sends you back to
+http://127.0.0.1:8976/callback, the address to register with the service. PLUGIN_REDIRECT_PORT is
+another port than 8976.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -31,8 +38,8 @@ fn main() -> ExitCode {
         ["check", dir] => check(Path::new(dir)),
         ["verify"] => verify(Path::new(".")),
         ["verify", dir] => verify(Path::new(dir)),
-        ["setup", dir] => setup(Path::new(dir), None),
-        ["setup", dir, answers] => setup(Path::new(dir), Some(answers)),
+        ["setup", dir] => setup(Path::new(dir), ""),
+        ["setup", dir, answers] => setup(Path::new(dir), answers),
         ["run", dir, tool] => run(Path::new(dir), tool, "{}"),
         ["run", dir, tool, input] => run(Path::new(dir), tool, input),
         _ => {
@@ -122,24 +129,85 @@ fn verify(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn setup(dir: &Path, answers: Option<&str>) -> Result<()> {
-    let answers = answers.map(serde_json::from_str).transpose();
-    let answers = answers.context("the answers are not JSON")?;
+fn setup(dir: &Path, answers: &str) -> Result<()> {
+    let step = match answers {
+        "" => Step::Start,
+        _ => Step::Answers(serde_json::from_str(answers).context("the answers are not JSON")?),
+    };
     let (_, plugin) = open(dir)?;
     let (kept, host) = instance(dir)?;
     // An app verifies once, when the plugin is added. Here, the secrets may differ every time.
     block_on(plugin.verify(&host))?.context("it does not work with its secrets")?;
-    match block_on(plugin.setup(answers, &host))?? {
-        Setup::Ask(form) => {
-            println!("{}", serde_json::to_string_pretty(&form)?);
-            eprintln!("Answer with: happy-plugin setup DIR '{{\"name\": answer, ...}}'");
+    let done = block_on(async {
+        let mut step = step;
+        loop {
+            match plugin.setup(step, &host).await? {
+                Setup::Redirect { url, state } => step = sign_in(&url, &state).await?,
+                Setup::Ask(form) => {
+                    println!("{}", serde_json::to_string_pretty(&form)?);
+                    eprintln!("Answer with: happy-plugin setup DIR '{{\"name\": answer, ...}}'");
+                    return anyhow::Ok(false);
+                }
+                Setup::Done => return Ok(true),
+            }
         }
-        Setup::Done => {
-            ready(&kept)?;
-            println!("The instance is ready.");
-        }
+    })??;
+    if done {
+        ready(&kept)?;
+        println!("The instance is ready.");
     }
     Ok(())
+}
+
+const CALLBACK: &str = "/callback";
+
+fn redirect_port() -> Result<u16> {
+    match std::env::var("PLUGIN_REDIRECT_PORT") {
+        Ok(port) => port.parse().context("PLUGIN_REDIRECT_PORT is not a port"),
+        Err(_) => Ok(8976),
+    }
+}
+
+/// Waits for the browser to come back from `url`.
+async fn sign_in(url: &str, state: &str) -> Result<Step> {
+    let port = redirect_port()?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).await;
+    let listener = listener.with_context(|| format!("listening on port {port}"))?;
+    // It comes from the plugin; a parsed URL has nothing a terminal would act on.
+    println!("Open this page to sign in:\n\n  {url}\n");
+    loop {
+        let (mut connection, _) = listener.accept().await?;
+        let mut line = String::new();
+        let mut reader = BufReader::new((&mut connection).take(16 * 1024));
+        // A browser may open a connection it does not use yet.
+        let read = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line));
+        if !matches!(read.await, Ok(Ok(_))) {
+            continue;
+        }
+        let query = (line.strip_prefix("GET "))
+            .and_then(|l| l.split(' ').next())
+            .and_then(|target| target.strip_prefix(CALLBACK)?.strip_prefix('?'));
+        let step = query.map(|q| returned(q, state));
+        let (status, text) = match &step {
+            Some(Ok(_)) => (
+                "200 OK",
+                "You can close this page and go back to the terminal.",
+            ),
+            _ => (
+                "400 Bad Request",
+                "This is not the sign-in that is under way.",
+            ),
+        };
+        let answer = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+            text.len()
+        );
+        // Whether the browser reads it does not matter.
+        let _ = connection.write_all(answer.as_bytes()).await;
+        if let Some(Ok(step)) = step {
+            return Ok(step);
+        }
+    }
 }
 
 fn run(dir: &Path, tool: &str, input: &str) -> Result<()> {
@@ -149,7 +217,7 @@ fn run(dir: &Path, tool: &str, input: &str) -> Result<()> {
     if !kept.join(READY).exists() {
         // Many plugins ask nothing.
         block_on(plugin.verify(&host))?.context("it does not work with its secrets")?;
-        let setup = block_on(plugin.setup(None, &host))??;
+        let setup = block_on(plugin.setup(Step::Start, &host))??;
         ensure!(
             setup == Setup::Done,
             "the instance is not set up; run `happy-plugin setup`"
@@ -178,7 +246,8 @@ fn instance(dir: &Path) -> Result<(PathBuf, DevHost)> {
         "PLUGIN_INSTANCE must be letters, digits, hyphens and underscores"
     );
     let kept = dir.join(".plugin").join(name);
-    let host = DevHost::new(&kept)?;
+    let back = format!("http://127.0.0.1:{}{CALLBACK}", redirect_port()?);
+    let host = DevHost::new(&kept)?.with_redirect_uri(back);
     Ok((kept, host))
 }
 
