@@ -16,7 +16,8 @@ Build and run plugins.
   happy-plugin run DIR TOOL [INPUT_JSON]   Run one tool of the built plugin
 
 DIR is the current folder unless given. `run` reads secret NAME from the environment variable
-PLUGIN_SECRET_NAME and keeps storage in DIR/.plugin-storage.json.";
+PLUGIN_SECRET_NAME. It keeps storage in DIR/.plugin-storage.json and managed secrets, unencrypted, in
+DIR/.plugin-secrets.json: keep both out of version control.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -110,7 +111,7 @@ fn check(dir: &Path) -> Result<()> {
 fn run(dir: &Path, tool: &str, input: &str) -> Result<()> {
     let input = serde_json::from_str(input).context("the input is not JSON")?;
     let (_, plugin) = open(dir)?;
-    let host = DevHost::new(dir.join(".plugin-storage.json"))?;
+    let host = DevHost::new(dir)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

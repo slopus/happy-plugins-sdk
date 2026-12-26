@@ -63,7 +63,8 @@ impl<E: std::error::Error> From<E> for Error {
     }
 }
 
-/// The value of a secret the manifest declares. Fails when it is not set.
+/// The value of one of the manifest's `secrets`, which a person gives the plugin and it only reads.
+/// Fails when it is not set. For those the plugin makes itself, see [`managed`].
 pub async fn secret(name: &str) -> Result<String> {
     rt::host(Operation::Secret { name: name.into() }).await
 }
@@ -78,6 +79,60 @@ pub fn now_ms() -> u64 {
 /// loses it.
 pub fn log(message: impl Into<String>) {
     rt::log(message.into());
+}
+
+/// The manifest's `managed_secrets`: those the plugin gets and keeps itself, such as the session or
+/// the OAuth tokens it signed in for. The host keeps them as secrets, apart from [`storage`].
+pub mod managed {
+    use serde::{Serialize, de::DeserializeOwned};
+
+    use crate::protocol::Operation;
+    use crate::{Result, rt};
+
+    /// The secret, if the plugin has set it.
+    pub async fn get<T: DeserializeOwned>(name: &str) -> Result<Option<T>> {
+        let value: Option<String> = rt::host(Operation::ManagedGet { name: name.into() }).await?;
+        Ok(value.map(|v| serde_json::from_str(&v)).transpose()?)
+    }
+
+    /// Keeps `value`, at most 64 KiB as JSON.
+    pub async fn set<T: Serialize + ?Sized>(name: &str, value: &T) -> Result<()> {
+        rt::host(Operation::ManagedSet {
+            name: name.into(),
+            value: serde_json::to_string(value)?,
+        })
+        .await
+    }
+
+    pub async fn delete(name: &str) -> Result<()> {
+        rt::host(Operation::ManagedDelete { name: name.into() }).await
+    }
+
+    /// The secret, renewed first unless it is `good`. When many calls find it is not, one runs
+    /// `renew`, which gets the old one if any, and the others wait and use what it made.
+    ///
+    /// When a server refuses a secret that looked good, ask again for one that is not the same:
+    /// `|s| s.token != refused`.
+    ///
+    /// `renew` must not renew the same secret, or it waits for itself until the call's time is up.
+    pub async fn get_or_renew<T: Serialize + DeserializeOwned>(
+        name: &str,
+        good: impl Fn(&T) -> bool,
+        renew: impl AsyncFnOnce(Option<T>) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(secret) = get(name).await?.filter(&good) {
+            return Ok(secret);
+        }
+        let _lock = rt::lock(name).await?;
+        // Another call may have renewed it meanwhile.
+        let old = match get(name).await? {
+            Some(secret) if good(&secret) => return Ok(secret),
+            old => old,
+        };
+        let new = renew(old).await?;
+        set(name, &new).await?;
+        Ok(new)
+    }
 }
 
 /// The plugin's own storage, which outlives a call. Calls that run at once share it, so change a

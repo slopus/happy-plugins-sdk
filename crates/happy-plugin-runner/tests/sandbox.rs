@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::future::{join_all, select};
@@ -12,10 +12,13 @@ use happy_plugin_runner::{
     Bundle, CallError, FetchRequest, FetchResponse, Host, Limits, Plugin, Swap,
 };
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
 
 struct TestHost {
     storage: Mutex<BTreeMap<String, String>>,
+    managed: Mutex<BTreeMap<String, String>>,
+    /// Of the one managed secret there is.
+    lock: Arc<tokio::sync::Mutex<()>>,
     fetched: Mutex<Vec<FetchRequest>>,
     token: Option<String>,
     /// Fetches running now, and the most there ever were.
@@ -29,6 +32,8 @@ impl Default for TestHost {
     fn default() -> Self {
         Self {
             storage: Mutex::default(),
+            managed: Mutex::default(),
+            lock: Arc::default(),
             fetched: Mutex::default(),
             token: None,
             open: AtomicUsize::new(0),
@@ -47,8 +52,31 @@ impl Drop for Open<'_> {
     }
 }
 
+/// What the session example's API answers.
+fn session_api(path: &str) -> Value {
+    match path {
+        "login" => json!({"accessToken": "a1", "refreshToken": "r1"}),
+        "refresh" => json!({"accessToken": "a2", "refreshToken": "r2"}),
+        "me" => json!({"firstName": "Ada", "lastName": "L", "email": "ada@example.com"}),
+        _ => panic!("fetched {path}"),
+    }
+}
+
 impl Host for TestHost {
+    type Lock = OwnedMutexGuard<()>;
+
     async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, String> {
+        if let Some(path) = request.url.strip_prefix("https://dummyjson.com/auth/") {
+            let body = session_api(path).to_string();
+            self.fetched.lock().unwrap().push(request);
+            // Slow, so that calls at once overlap.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            return Ok(FetchResponse {
+                status: 200,
+                headers: vec![],
+                body,
+            });
+        }
         let name = request.url.rsplit_once("/repos/").unwrap().1.to_owned();
         self.fetched.lock().unwrap().push(request);
         let open = self.open.fetch_add(1, SeqCst) + 1;
@@ -64,6 +92,21 @@ impl Host for TestHost {
     }
     async fn secret(&self, _: &str) -> Result<Option<String>, String> {
         Ok(self.token.clone())
+    }
+    async fn managed_get(&self, name: &str) -> Result<Option<String>, String> {
+        tokio::task::yield_now().await;
+        Ok(self.managed.lock().unwrap().get(name).cloned())
+    }
+    async fn managed_set(&self, name: &str, value: String) -> Result<(), String> {
+        self.managed.lock().unwrap().insert(name.into(), value);
+        Ok(())
+    }
+    async fn managed_delete(&self, name: &str) -> Result<(), String> {
+        self.managed.lock().unwrap().remove(name);
+        Ok(())
+    }
+    async fn managed_lock(&self, _: &str) -> Result<Self::Lock, String> {
+        Ok(self.lock.clone().lock_owned().await)
     }
     async fn storage_get(&self, key: &str) -> Result<Option<String>, String> {
         // So that calls at once all read before any writes.
@@ -95,19 +138,27 @@ impl Host for TestHost {
     fn log(&self, _: &str) {}
 }
 
-/// The example, built by the command people use.
+/// An example, built by the command people use.
+fn build(name: &str) -> Bundle {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let dir = examples.join(name);
+    let built = Command::new(env!("CARGO_BIN_EXE_happy-plugin"))
+        .arg("build")
+        .arg(&dir)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    Bundle::open(&dir.join("dist")).unwrap()
+}
+
 fn example() -> &'static Bundle {
     static BUNDLE: OnceLock<Bundle> = OnceLock::new();
-    BUNDLE.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello");
-        let built = Command::new(env!("CARGO_BIN_EXE_happy-plugin"))
-            .arg("build")
-            .arg(&dir)
-            .status()
-            .unwrap();
-        assert!(built.success());
-        Bundle::open(&dir.join("dist")).unwrap()
-    })
+    BUNDLE.get_or_init(|| build("hello"))
+}
+
+fn session() -> Plugin {
+    static BUNDLE: OnceLock<Bundle> = OnceLock::new();
+    Plugin::new(BUNDLE.get_or_init(|| build("session")), Limits::default()).unwrap()
 }
 
 fn hello() -> Plugin {
@@ -125,6 +176,10 @@ fn small() -> Limits {
 /// A module whose `plugin_step_v1` is `step`, with `data` at address 0, under the example's
 /// manifest.
 fn module(alloc: &str, step: &str, data: &str) -> Plugin {
+    Plugin::new(&bundle(alloc, step, data), small()).unwrap()
+}
+
+fn bundle(alloc: &str, step: &str, data: &str) -> Bundle {
     let data = data.replace('"', "\\\"");
     let wat = format!(
         r#"(module
@@ -133,11 +188,10 @@ fn module(alloc: &str, step: &str, data: &str) -> Plugin {
              (func (export "plugin_alloc") (param i32) (result i32) {alloc})
              (func $step (export "plugin_step_v1") (param i32 i32) (result i64) {step}))"#
     );
-    let bundle = Bundle {
+    Bundle {
         wasm: wat::parse_str(wat).unwrap(),
         ..example().clone()
-    };
-    Plugin::new(&bundle, small()).unwrap()
+    }
 }
 
 const ALLOC: &str = "i32.const 4096";
@@ -214,7 +268,7 @@ async fn opened(host: &TestHost, count: usize) {
 
 #[tokio::test]
 async fn a_call_can_be_a_task_of_its_own() {
-    let host = std::sync::Arc::new(TestHost::default());
+    let host = Arc::new(TestHost::default());
     let call = async move { hello().call("hello", json!({"name": "Ada"}), &*host).await };
     assert!(tokio::spawn(call).await.unwrap().is_ok());
 }
@@ -297,6 +351,111 @@ async fn updates_at_once_are_all_kept() {
         .collect();
     times.sort_unstable();
     assert_eq!(times, (1..=100).collect::<Vec<_>>());
+}
+
+impl TestHost {
+    fn signed_up() -> Self {
+        Self {
+            token: Some("given".into()),
+            ..Self::default()
+        }
+    }
+
+    /// How often `path` of the session example's API was fetched.
+    fn count(&self, path: &str) -> usize {
+        let fetched = self.fetched.lock().unwrap();
+        fetched.iter().filter(|r| r.url.ends_with(path)).count()
+    }
+}
+
+#[tokio::test]
+async fn calls_at_once_renew_a_managed_secret_once() {
+    let (plugin, host) = (session(), TestHost::signed_up());
+    let all = || join_all((0..100).map(|_| plugin.call("who_am_i", json!({}), &host)));
+    assert!(all().await.iter().all(Result::is_ok));
+    assert_eq!((host.count("login"), host.count("refresh")), (1, 0));
+    assert!(host.managed.lock().unwrap()["SESSION"].contains("a1"));
+    assert!(host.storage.lock().unwrap().is_empty());
+
+    // Once it has expired, one of them refreshes it.
+    let old = json!({"tokens": {"accessToken": "a1", "refreshToken": "r1"}, "expires_at": 1});
+    let old = old.to_string();
+    host.managed.lock().unwrap().insert("SESSION".into(), old);
+    assert!(all().await.iter().all(Result::is_ok));
+    assert_eq!((host.count("login"), host.count("refresh")), (1, 1));
+    assert!(host.managed.lock().unwrap()["SESSION"].contains("a2"));
+}
+
+#[tokio::test]
+async fn a_call_that_ends_lets_go_of_its_lock() {
+    // Nothing is given, so signing in fails while the lock is held.
+    let (plugin, host) = (session(), TestHost::default());
+    let failed = plugin.call("who_am_i", json!({}), &host).await;
+    assert!(matches!(failed, Err(CallError::Failed(why)) if why.contains("not set")));
+    assert!(host.lock.try_lock().is_ok());
+
+    // So does one that is dropped halfway.
+    let host = TestHost::signed_up();
+    let mut call = Box::pin(plugin.call("who_am_i", json!({}), &host));
+    while host.count("login") == 0 {
+        let _ = tokio::time::timeout(Duration::from_millis(1), &mut call).await;
+    }
+    assert!(host.lock.try_lock().is_err());
+    drop(call);
+    assert!(host.lock.try_lock().is_ok());
+}
+
+/// More wait for the lock than may run at once, and the holder still gets its turn.
+#[tokio::test]
+async fn waiting_for_a_lock_takes_no_place() {
+    let lock = |id: u32| json!({"id": id, "op": "managed_lock", "name": "SESSION"});
+    let mut requests: Vec<Value> = (1..=10).map(lock).collect();
+    requests.push(json!({"id": 11, "op": "secret", "name": "USERNAME"}));
+    // Answers its first event with the requests, its second (the lock) with nothing new, and its
+    // third (the secret) with a result.
+    let outputs = [
+        json!({"requests": requests}),
+        json!({}),
+        json!({"result": {"ok": "done"}}),
+    ]
+    .map(|o| o.to_string());
+    let ends: Vec<usize> = outputs
+        .iter()
+        .scan(0, |end, o| {
+            *end += o.len();
+            Some(*end)
+        })
+        .collect();
+    let at = |i: usize| {
+        let start = ends[i] - outputs[i].len();
+        format!(
+            "(i64.const {})",
+            (start as u64) << 32 | outputs[i].len() as u64
+        )
+    };
+    let step = format!(
+        "(i32.store (i32.const 8000) (i32.add (i32.load (i32.const 8000)) (i32.const 1)))
+         (if (result i64) (i32.eq (i32.load (i32.const 8000)) (i32.const 1)) (then {})
+           (else (if (result i64) (i32.eq (i32.load (i32.const 8000)) (i32.const 2)) (then {})
+             (else {}))))",
+        at(0),
+        at(1),
+        at(2)
+    );
+    let limits = Limits {
+        concurrent_requests: 1,
+        time: Duration::from_secs(5),
+        ..small()
+    };
+    let bundle = Bundle {
+        manifest: session().manifest().clone(),
+        ..bundle(ALLOC, &step, &outputs.concat())
+    };
+    let plugin = Plugin::new(&bundle, limits).unwrap();
+    let done = plugin
+        .call("who_am_i", json!({}), &TestHost::signed_up())
+        .await;
+    assert_eq!(done, Ok(json!("done")));
 }
 
 #[tokio::test]
@@ -440,6 +599,16 @@ fn checks_the_manifest_and_images() {
         ("/hosts/0", json!("127.0.0.1")),
         ("/hosts/0", json!("a.com/path")),
         ("/secrets/0/name", json!("token")),
+        ("/secrets/0/optional", json!("yes")),
+        (
+            "/managed_secrets",
+            json!([{"name": "session", "description": "x"}]),
+        ),
+        // The name of a given one.
+        (
+            "/managed_secrets",
+            json!([{"name": "GITHUB_TOKEN", "description": "x"}]),
+        ),
         ("/tools", json!([])),
         ("/tools/1/name", json!("hello")),
         ("/tools/0/effect", json!("none")),

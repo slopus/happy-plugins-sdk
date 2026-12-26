@@ -53,7 +53,8 @@ An output with a `result` ends the call. Requests still open are canceled, and t
 Unix epoch.
 
 - A request's `id` is a number from 1 up, higher than any the plugin used before in the call.
-- `cancel` lists requests whose answer is no longer wanted. What they did may already be done.
+- `cancel` lists requests whose answer is no longer wanted. What they did may already be done. An `id`
+  the host does not know is ignored.
 
 ## Requests
 
@@ -61,6 +62,10 @@ Unix epoch.
 | --- | --- |
 | `{"op": "fetch", "method", "url", "headers": [["name", "value"]], "body": "text"}` | `{"status", "headers", "body"}` |
 | `{"op": "secret", "name"}` | the value |
+| `{"op": "managed_get", "name"}` | the value, or `null` |
+| `{"op": "managed_set", "name", "value"}` | `null` |
+| `{"op": "managed_delete", "name"}` | `null` |
+| `{"op": "managed_lock", "name"}` | `null`, once no other request holds the lock |
 | `{"op": "storage_get", "key"}` | the value, or `null` |
 | `{"op": "storage_set", "key", "value"}` | `null` |
 | `{"op": "storage_swap", "key", "old", "new"}` | `{"swapped", "current"}` |
@@ -69,6 +74,10 @@ Unix epoch.
 `headers` and `body` of a fetch are optional. A storage key is 1 to 256 bytes and its value is text; the
 Rust SDK keeps JSON in it. `storage_swap` sets `new` only if the key holds `old`, where `null` means
 nothing, and otherwise answers what it holds.
+
+`secret` reads the manifest's `secrets`, and the `managed_` requests its `managed_secrets`, whose values
+are text of at most 64 KiB. A lock is held until its request is canceled, even after the answer, or the
+call ends. A request that waits for a lock does not count towards the requests open at once.
 
 A request the host refuses is an `error` the plugin can handle. An output that is not valid, waiting with
 no request open, or going over a limit ends the call.

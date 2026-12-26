@@ -21,12 +21,19 @@ use crate::{Bundle, Manifest};
 /// How much CPU a call uses before it lets others on its thread run: about a millisecond.
 const FUEL_SLICE: u64 = 1_000_000;
 
+const MAX_MANAGED: usize = 64 * 1024;
+
 /// What a plugin reaches outside its sandbox. The sandbox asks only for what the manifest allows;
 /// an error's text is shown to the plugin.
 ///
 /// One call may ask for several things at once. A future is dropped when its answer is no longer
 /// wanted. Write each method as an `async fn` that does not block its thread.
+///
+/// Keep secrets and storage apart for each installation of a plugin.
 pub trait Host: Sync {
+    /// Holds a managed secret's lock until dropped.
+    type Lock: Send;
+
     /// Sends `request`, whose URL is HTTPS on a host the manifest lists. Follow no redirect, or a
     /// listed host could lead to any other. To run plugins you do not trust, also refuse hosts
     /// that resolve to private addresses. Read no more of a body than you mean to hold in memory.
@@ -34,8 +41,23 @@ pub trait Host: Sync {
         &self,
         request: FetchRequest,
     ) -> impl Future<Output = Result<FetchResponse, String>> + Send;
-    /// A secret the manifest declares; `None` when it is not set.
+    /// One of the manifest's `secrets`, as a person gave it; `None` when it is not set.
     fn secret(&self, name: &str) -> impl Future<Output = Result<Option<String>, String>> + Send;
+    /// One of the manifest's `managed_secrets`, as the plugin set it. Keep these as you keep any
+    /// secret: encrypted, and never shown or logged.
+    fn managed_get(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<String>, String>> + Send;
+    fn managed_set(
+        &self,
+        name: &str,
+        value: String,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    fn managed_delete(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
+    /// Waits until nobody holds the lock of a managed secret, then holds it. It must exclude every
+    /// call of the installation, on other machines too, and end by itself if this process dies.
+    fn managed_lock(&self, name: &str) -> impl Future<Output = Result<Self::Lock, String>> + Send;
     fn storage_get(&self, key: &str)
     -> impl Future<Output = Result<Option<String>, String>> + Send;
     fn storage_set(
@@ -62,7 +84,7 @@ pub struct Limits {
     pub fuel: u64,
     /// Requests to the host and log lines, in all.
     pub requests: usize,
-    /// Requests running at once. More wait their turn.
+    /// Requests running at once, besides those that wait for a lock. More wait their turn.
     pub concurrent_requests: usize,
     /// The largest JSON message either way.
     pub message_bytes: usize,
@@ -186,6 +208,10 @@ impl Plugin {
         let mut queued: VecDeque<Request> = VecDeque::new();
         let mut running = FuturesUnordered::new();
         let mut aborts: HashMap<u32, AbortHandle> = HashMap::new();
+        let mut locks: HashMap<u32, H::Lock> = HashMap::new();
+        // Of `running`, those that count towards the limit. One that waits for a lock does not, or
+        // enough of them would keep the lock's holder from ever finishing.
+        let mut busy = 0;
         loop {
             let output = instance.step(event, limits).await?;
             asked += output.requests.len() + output.logs.len();
@@ -207,24 +233,31 @@ impl Plugin {
             }
             for id in output.cancel {
                 queued.retain(|r| r.id != id);
+                locks.remove(&id);
                 if let Some(abort) = aborts.remove(&id) {
                     abort.abort();
                 }
             }
             event = loop {
-                while aborts.len() < limits.concurrent_requests
+                while busy < limits.concurrent_requests
                     && let Some(Request { id, operation }) = queued.pop_front()
                 {
+                    let counts = !matches!(operation, Operation::ManagedLock { .. });
+                    busy += usize::from(counts);
                     let (answer, abort) = abortable(answer(&self.manifest, operation, host));
                     aborts.insert(id, abort);
-                    running.push(async move { (id, answer.await) });
+                    running.push(async move { (id, counts, answer.await) });
                 }
                 match running.next().await {
-                    Some((id, Ok(reply))) => {
-                        aborts.remove(&id);
-                        break EventKind::Reply { id, reply };
+                    Some((id, counts, done)) => {
+                        busy -= usize::from(counts);
+                        if let Ok((reply, lock)) = done {
+                            aborts.remove(&id);
+                            locks.extend(lock.map(|lock| (id, lock)));
+                            break EventKind::Reply { id, reply };
+                        }
+                        // Canceled: its place is free for another.
                     }
-                    Some((_, Err(_aborted))) => {}
                     None => return stop("it waits for nothing"),
                 }
             };
@@ -334,8 +367,14 @@ impl Instance {
     }
 }
 
-/// Does what the plugin asks, if the manifest allows it. A refusal is an error the plugin reads.
-async fn answer<H: Host>(manifest: &Manifest, operation: Operation, host: &H) -> Reply {
+/// Does what the plugin asks, if the manifest allows it, and answers with the lock it took, if any. A
+/// refusal is an error the plugin reads.
+async fn answer<H: Host>(
+    manifest: &Manifest,
+    operation: Operation,
+    host: &H,
+) -> (Reply, Option<H::Lock>) {
+    let mut lock = None;
     let answer = async {
         match operation {
             Operation::Fetch(mut request) => {
@@ -354,6 +393,24 @@ async fn answer<H: Host>(manifest: &Manifest, operation: Operation, host: &H) ->
                     .map(Value::String)
                     .ok_or_else(|| format!("The secret `{name}` is not set."))
             }
+            Operation::ManagedGet { name } => {
+                Ok(json!(host.managed_get(managed(manifest, &name)?).await?))
+            }
+            Operation::ManagedSet { name, value } => {
+                if value.len() > MAX_MANAGED {
+                    return Err(format!("A managed secret is at most {MAX_MANAGED} bytes."));
+                }
+                Ok(json!(
+                    host.managed_set(managed(manifest, &name)?, value).await?
+                ))
+            }
+            Operation::ManagedDelete { name } => {
+                Ok(json!(host.managed_delete(managed(manifest, &name)?).await?))
+            }
+            Operation::ManagedLock { name } => {
+                lock = Some(host.managed_lock(managed(manifest, &name)?).await?);
+                Ok(Value::Null)
+            }
             Operation::StorageGet { key } => Ok(json!(host.storage_get(checked_key(&key)?).await?)),
             Operation::StorageSet { key, value } => {
                 Ok(json!(host.storage_set(checked_key(&key)?, value).await?))
@@ -366,7 +423,17 @@ async fn answer<H: Host>(manifest: &Manifest, operation: Operation, host: &H) ->
             }
         }
     };
-    answer.await.map_or_else(Reply::Error, Reply::Ok)
+    let reply = answer.await.map_or_else(Reply::Error, Reply::Ok);
+    (reply, lock)
+}
+
+/// `name`, if the manifest lists it as a managed secret.
+fn managed<'a>(manifest: &Manifest, name: &'a str) -> Result<&'a str, String> {
+    if manifest.managed_secrets.iter().any(|s| s.name == name) {
+        Ok(name)
+    } else {
+        Err(format!("The manifest declares no managed secret `{name}`."))
+    }
 }
 
 /// The URL as parsed here, so the host sends to exactly what was checked.
@@ -414,6 +481,20 @@ mod tests {
     struct Yes;
 
     impl Host for Yes {
+        type Lock = ();
+
+        async fn managed_get(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        async fn managed_set(&self, _: &str, _: String) -> Result<(), String> {
+            Ok(())
+        }
+        async fn managed_delete(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn managed_lock(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
         async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, String> {
             Ok(FetchResponse {
                 status: 200,
@@ -446,9 +527,13 @@ mod tests {
 
     async fn ask(operation: Value) -> Result<Value, String> {
         let manifest = include_str!("../../../examples/hello/plugin.json");
-        let manifest = serde_json::from_str(manifest).unwrap();
+        let mut manifest: Manifest = serde_json::from_str(manifest).unwrap();
+        manifest.managed_secrets.push(crate::ManagedSecret {
+            name: "SESSION".into(),
+            description: "A session.".into(),
+        });
         let operation = serde_json::from_value(operation).unwrap();
-        match answer(&manifest, operation, &Yes).await {
+        match answer(&manifest, operation, &Yes).await.0 {
             Reply::Ok(value) => Ok(value),
             Reply::Error(why) => Err(why),
         }
@@ -481,5 +566,22 @@ mod tests {
                 .contains("not set")
         );
         assert!(ask(json!({"op": "storage_get", "key": ""})).await.is_err());
+
+        // Neither kind of secret is reached as the other, so a given one is never written.
+        assert!(secret("SESSION").await.is_err());
+        for op in [
+            "managed_get",
+            "managed_set",
+            "managed_delete",
+            "managed_lock",
+        ] {
+            let with = |name: &str| ask(json!({"op": op, "name": name, "value": "x"}));
+            assert!(with("SESSION").await.is_ok(), "{op}");
+            assert!(with("GITHUB_TOKEN").await.is_err(), "{op}");
+            assert!(with("OTHER").await.is_err(), "{op}");
+        }
+        let large = "x".repeat(MAX_MANAGED + 1);
+        let large = json!({"op": "managed_set", "name": "SESSION", "value": large});
+        assert!(ask(large).await.is_err());
     }
 }

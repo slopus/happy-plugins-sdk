@@ -7,7 +7,11 @@
   "icon": "images/icon.png",
   "hosts": ["api.github.com"],
   "secrets": [
-    { "name": "GITHUB_TOKEN", "description": "Optional. A GitHub token, for a higher rate limit." }
+    {
+      "name": "GITHUB_TOKEN",
+      "description": "A GitHub token, for a higher rate limit.",
+      "optional": true
+    }
   ],
   "tools": [
     {

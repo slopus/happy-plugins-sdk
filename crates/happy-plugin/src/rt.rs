@@ -53,16 +53,41 @@ pub fn log(message: String) {
 
 /// Asks the host. Sent when first polled; dropped before the answer, it is canceled.
 pub async fn host<T: DeserializeOwned>(operation: Operation) -> Result<T> {
-    let id = runtime(|rt| {
+    match ask(operation).await {
+        Reply::Ok(value) => Ok(serde_json::from_value(value)?),
+        Reply::Error(message) => Err(Error::new(message)),
+    }
+}
+
+fn ask(operation: Operation) -> Answer {
+    runtime(|rt| {
         rt.last_id += 1;
         let id = rt.last_id;
         rt.output.requests.push(Request { id, operation });
         rt.waiting.insert(id, Waiting::Sent(None));
-        id
-    });
-    match (Answer { id }).await {
-        Reply::Ok(value) => Ok(serde_json::from_value(value)?),
+        Answer { id }
+    })
+}
+
+/// A lock on a managed secret, let go of when dropped.
+pub struct Lock {
+    id: u32,
+}
+
+pub async fn lock(name: &str) -> Result<Lock> {
+    let answer = ask(Operation::ManagedLock { name: name.into() });
+    // Made first, so the lock is let go of even when this is dropped as the answer comes.
+    let lock = Lock { id: answer.id };
+    match answer.await {
+        Reply::Ok(_) => Ok(lock),
         Reply::Error(message) => Err(Error::new(message)),
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // The host ignores one it does not know.
+        runtime(|rt| rt.output.cancel.push(self.id));
     }
 }
 

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use happy_plugin::protocol::{FetchRequest, FetchResponse, Swap};
@@ -10,31 +11,25 @@ use crate::Host;
 const MAX_BODY: usize = 1024 * 1024;
 
 /// A host for trying a plugin on your own computer: the real network, secrets from
-/// `PLUGIN_SECRET_<NAME>` environment variables, and storage in a JSON file.
+/// `PLUGIN_SECRET_<NAME>` environment variables, and storage and managed secrets in JSON files. The
+/// files are **not encrypted**, and locks hold only within this process.
 pub struct DevHost {
     client: reqwest::Client,
-    /// Locked while the file is read and written, so changes at once do not lose each other.
-    storage: Mutex<PathBuf>,
+    storage: File,
+    managed: File,
+    locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 type Stored = BTreeMap<String, String>;
 
-impl DevHost {
-    pub fn new(storage: PathBuf) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()?;
-        Ok(Self {
-            client,
-            storage: Mutex::new(storage),
-        })
-    }
+/// Locked while it is read and written, so changes at once do not lose each other.
+struct File(Mutex<PathBuf>);
 
+impl File {
     /// Runs `with` on what is stored, and saves it when `with` answers that it changed.
-    fn stored<T>(&self, with: impl FnOnce(&mut Stored) -> (T, bool)) -> Result<T, String> {
-        let file = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut stored: Stored = match std::fs::read(&*file) {
+    fn with<T>(&self, with: impl FnOnce(&mut Stored) -> (T, bool)) -> Result<T, String> {
+        let path = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut stored: Stored = match std::fs::read(&*path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(text)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::new(),
             Err(e) => return Err(text(e)),
@@ -42,9 +37,46 @@ impl DevHost {
         let (answer, changed) = with(&mut stored);
         if changed {
             let bytes = serde_json::to_vec_pretty(&stored).map_err(text)?;
-            std::fs::write(&*file, bytes).map_err(text)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.open(&*path).map_err(text)?;
+            file.write_all(&bytes).map_err(text)?;
         }
         Ok(answer)
+    }
+
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        self.with(|all| (all.get(key).cloned(), false))
+    }
+
+    fn set(&self, key: &str, value: String) -> Result<(), String> {
+        self.with(|all| {
+            all.insert(key.to_owned(), value);
+            ((), true)
+        })
+    }
+
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.with(|all| ((), all.remove(key).is_some()))
+    }
+}
+
+impl DevHost {
+    /// Keeps its files in the folder `dir`: `.plugin-storage.json` and `.plugin-secrets.json`.
+    pub fn new(dir: &Path) -> anyhow::Result<Self> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let file = |name| File(Mutex::new(dir.join(name)));
+        Ok(Self {
+            client,
+            storage: file(".plugin-storage.json"),
+            managed: file(".plugin-secrets.json"),
+            locks: Mutex::default(),
+        })
     }
 }
 
@@ -54,6 +86,8 @@ fn text(error: impl Into<anyhow::Error>) -> String {
 }
 
 impl Host for DevHost {
+    type Lock = tokio::sync::OwnedMutexGuard<()>;
+
     async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, String> {
         let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(text)?;
         let mut builder = self.client.request(method, &request.url);
@@ -88,15 +122,32 @@ impl Host for DevHost {
         Ok(std::env::var(format!("PLUGIN_SECRET_{name}")).ok())
     }
 
+    async fn managed_get(&self, name: &str) -> Result<Option<String>, String> {
+        self.managed.get(name)
+    }
+
+    async fn managed_set(&self, name: &str, value: String) -> Result<(), String> {
+        self.managed.set(name, value)
+    }
+
+    async fn managed_delete(&self, name: &str) -> Result<(), String> {
+        self.managed.delete(name)
+    }
+
+    async fn managed_lock(&self, name: &str) -> Result<Self::Lock, String> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+            locks.entry(name.to_owned()).or_default().clone()
+        };
+        Ok(lock.lock_owned().await)
+    }
+
     async fn storage_get(&self, key: &str) -> Result<Option<String>, String> {
-        self.stored(|all| (all.get(key).cloned(), false))
+        self.storage.get(key)
     }
 
     async fn storage_set(&self, key: &str, value: String) -> Result<(), String> {
-        self.stored(|all| {
-            all.insert(key.to_owned(), value);
-            ((), true)
-        })
+        self.storage.set(key, value)
     }
 
     async fn storage_swap(
@@ -105,7 +156,7 @@ impl Host for DevHost {
         old: Option<String>,
         new: String,
     ) -> Result<Swap, String> {
-        self.stored(|all| {
+        self.storage.with(|all| {
             let current = all.get(key).cloned();
             let swapped = current == old;
             if swapped {
@@ -116,7 +167,7 @@ impl Host for DevHost {
     }
 
     async fn storage_delete(&self, key: &str) -> Result<(), String> {
-        self.stored(|all| ((), all.remove(key).is_some()))
+        self.storage.delete(key)
     }
 
     fn log(&self, message: &str) {

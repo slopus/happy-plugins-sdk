@@ -30,7 +30,7 @@ pub struct Output {
     /// For the host to run, all at once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<Request>,
-    /// Requests whose answer is no longer wanted.
+    /// Requests whose answer is no longer wanted, and locks to let go of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cancel: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -53,6 +53,21 @@ pub struct Request {
 pub enum Operation {
     Fetch(FetchRequest),
     Secret {
+        name: String,
+    },
+    ManagedGet {
+        name: String,
+    },
+    ManagedSet {
+        name: String,
+        value: String,
+    },
+    ManagedDelete {
+        name: String,
+    },
+    /// Answered once no other call holds the lock. Held until the request is canceled or the call
+    /// ends.
+    ManagedLock {
         name: String,
     },
     StorageGet {

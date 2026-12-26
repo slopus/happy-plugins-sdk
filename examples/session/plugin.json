@@ -1,0 +1,24 @@
+{
+  "manifest_version": 1,
+  "id": "session",
+  "name": "Session",
+  "version": "0.1.0",
+  "description": "Signs in to the demo API at dummyjson.com, and keeps the session.",
+  "icon": "images/icon.png",
+  "hosts": ["dummyjson.com"],
+  "secrets": [
+    { "name": "USERNAME", "description": "Your username, such as the demo user `emilys`." },
+    { "name": "PASSWORD", "description": "Your password: `emilyspass` for the demo user." }
+  ],
+  "managed_secrets": [
+    { "name": "SESSION", "description": "The tokens the plugin gets when it signs in." }
+  ],
+  "tools": [
+    {
+      "name": "who_am_i",
+      "description": "The name and email of the account it is signed in to.",
+      "effect": "read",
+      "parameters": { "type": "object", "properties": {} }
+    }
+  ]
+}

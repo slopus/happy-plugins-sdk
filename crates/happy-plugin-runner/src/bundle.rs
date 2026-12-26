@@ -31,8 +31,12 @@ pub struct Manifest {
     /// The hosts it may send HTTPS requests to, each exactly, such as `api.example.com`.
     #[serde(default)]
     pub hosts: Vec<String>,
+    /// What a person gives the plugin, such as an API key. It only reads them.
     #[serde(default)]
     pub secrets: Vec<Secret>,
+    /// What the plugin gets and keeps itself, such as OAuth tokens.
+    #[serde(default)]
+    pub managed_secrets: Vec<ManagedSecret>,
     pub tools: Vec<Tool>,
 }
 
@@ -40,6 +44,17 @@ pub struct Manifest {
 #[serde(deny_unknown_fields)]
 pub struct Secret {
     /// Uppercase letters, digits and underscores, starting with a letter.
+    pub name: String,
+    pub description: String,
+    /// Whether the plugin is of use without it.
+    #[serde(default)]
+    pub optional: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedSecret {
+    /// As a [`Secret`]'s, and not the name of one.
     pub name: String,
     pub description: String,
 }
@@ -97,8 +112,9 @@ impl Manifest {
                 "`{host}` in `hosts` must be a plain lowercase domain name"
             );
         }
-        for secret in &self.secrets {
-            let name = &secret.name;
+        let given = self.secrets.iter().map(|s| (&s.name, &s.description));
+        let managed = (self.managed_secrets.iter()).map(|s| (&s.name, &s.description));
+        for (name, description) in given.clone().chain(managed.clone()) {
             ensure!(
                 (1..=64).contains(&name.len())
                     && name.starts_with(|c: char| c.is_ascii_uppercase())
@@ -106,9 +122,9 @@ impl Manifest {
                         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
                 "secret `{name}` must be uppercase letters, digits and underscores"
             );
-            text("a secret's description", &secret.description, 1024)?;
+            text("a secret's description", description, 1024)?;
         }
-        unique("secret", self.secrets.iter().map(|s| &s.name))?;
+        unique("secret", given.chain(managed).map(|(name, _)| name))?;
         ensure!(!self.tools.is_empty(), "`tools` is empty");
         for tool in &self.tools {
             let name = &tool.name;
