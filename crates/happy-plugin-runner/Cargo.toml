@@ -6,9 +6,20 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["dev"]
+# The `happy-plugin` command and `DevHost`, with an HTTP client. An app that runs plugins needs none
+# of it: depend on this crate with `default-features = false`.
+dev = ["dep:reqwest", "tokio/io-util", "tokio/macros", "tokio/net"]
+
 [[bin]]
 name = "happy-plugin"
 path = "src/main.rs"
+required-features = ["dev"]
+
+[[test]]
+name = "sandbox"
+required-features = ["dev"]
 
 [dependencies]
 anyhow = "1"
@@ -16,15 +27,16 @@ base64 = "0.23"
 futures-util = "0.3"
 getrandom = "0.4"
 happy-plugin = { path = "../happy-plugin", version = "0.1.0" }
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 url = "2"
 # Without `wat`, so only binary modules load.
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "memory64", "auto-dispatch"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 sha2 = "0.11"
 tempfile = "3"
 wat = "1"

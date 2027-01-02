@@ -909,6 +909,46 @@ async fn a_busy_call_lets_others_run() {
     }
 }
 
+/// On a runtime of its own, endless plugins leave the app's only thread free.
+#[tokio::test]
+async fn runs_code_apart_from_the_app() {
+    let apart = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let host = TestHost::default();
+    let limits = Limits {
+        fuel: u64::MAX,
+        ..small()
+    };
+    let endless = Plugin::new(&bundle(ALLOC, SPIN, ""), limits).unwrap();
+    let endless = endless.on(apart.handle().clone());
+    let spinning = join_all((0..4).map(|_| endless.call("hello", json!({}), &host)));
+    let mut spinning = Box::pin(spinning);
+    let mut slowest = Duration::ZERO;
+    for _ in 0..100 {
+        let start = std::time::Instant::now();
+        let _ = futures_util::poll!(&mut spinning);
+        slowest = slowest.max(start.elapsed());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(slowest < Duration::from_millis(50), "{slowest:?}");
+    // Others still get their turn there, and what they ask is still answered here.
+    let plugin = hello().on(apart.handle().clone());
+    let result = plugin.call("hello", json!({"name": "Ada"}), &host).await;
+    assert_eq!(result.unwrap()["greeting"], "Hello, Ada!");
+    // Dropped calls stop.
+    drop(spinning);
+    let idle = async {
+        while apart.metrics().num_alive_tasks() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let idle = tokio::time::timeout(Duration::from_secs(10), idle).await;
+    assert!(idle.is_ok());
+    apart.shutdown_background();
+}
+
 #[tokio::test]
 async fn stops_what_goes_over_a_limit() {
     let cpu = "it used too much CPU";
@@ -1031,12 +1071,36 @@ fn checks_the_manifest_and_images() {
         ("/network/domains/0", json!("a.com/path")),
         ("/secrets/0/name", json!("token")),
         ("/secrets/0/optional", json!("yes")),
+        ("/secrets/0/send", json!({"url": "https://api.github.com/"})),
+        (
+            "/secrets/0/send",
+            json!({"url": "https://api.github.com/", "header": "a", "json": "b"}),
+        ),
+        (
+            "/secrets/0/send",
+            json!({"url": "https://evil.example/", "header": "a"}),
+        ),
+        (
+            "/secrets/0/send",
+            json!({"url": "http://api.github.com/", "header": "a"}),
+        ),
+        (
+            "/secrets/0/send",
+            json!({"url": "https://api.github.com", "header": "a"}),
+        ),
+        (
+            "/secrets/0/send",
+            json!({"url": "https://api.github.com/", "header": "Host"}),
+        ),
         ("/tools", json!([])),
         ("/tools/1/name", json!("hello")),
         ("/tools/0/effect", json!("none")),
         ("/tools/0/parameters", json!({"type": "string"})),
     ] {
         let mut manifest = good.clone();
+        manifest["secrets"][0]["send"] =
+            json!({"url": "https://api.github.com/", "header": "authorization"});
+        assert!(read(&manifest).is_ok());
         *manifest.pointer_mut(at).unwrap() = bad.clone();
         assert!(read(&manifest).is_err(), "{at} = {bad} was accepted");
     }

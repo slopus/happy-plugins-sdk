@@ -11,10 +11,12 @@ use happy_plugin::protocol::{
 };
 use happy_plugin::ui::{Node, Page as Asked, UiEvent};
 use serde_json::{Value, json};
+use tokio::runtime::Handle;
 use wasmi::errors::HostError;
 use wasmi::{
-    CompilationMode, Config, Engine, Error, Extern, Linker, Memory, Module, Store, StoreLimits,
-    StoreLimitsBuilder, TrapCode, TypedFunc, TypedResumableCall, WasmParams, WasmResults,
+    CompilationMode, Config, EnforcedLimits, Engine, Error, Extern, Linker, Memory, Module, Store,
+    StoreLimits, StoreLimitsBuilder, TrapCode, TypedFunc, TypedResumableCall, WasmParams,
+    WasmResults,
 };
 
 use crate::{Bundle, Manifest};
@@ -253,6 +255,7 @@ pub struct Plugin {
     manifest: Arc<Manifest>,
     module: Module,
     limits: Limits,
+    runtime: Option<Handle>,
 }
 
 impl Plugin {
@@ -262,6 +265,7 @@ impl Plugin {
         config
             .consume_fuel(true)
             .compilation_mode(CompilationMode::Eager)
+            .enforced_limits(EnforcedLimits::strict())
             .allow_start_fn(false)
             .wasm_multi_memory(false)
             .wasm_memory64(false)
@@ -275,7 +279,16 @@ impl Plugin {
             manifest: Arc::new(bundle.manifest.clone()),
             module,
             limits,
+            runtime: None,
         })
+    }
+
+    /// Runs the plugin's code on `runtime` from now on, and on no other thread. What it asks its host
+    /// is still done where the call is. Give plugins a runtime of their own, and however much they
+    /// compute, your app's threads do none of it. It needs neither I/O nor a timer.
+    pub fn on(mut self, runtime: Handle) -> Self {
+        self.runtime = Some(runtime);
+        self
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -342,9 +355,22 @@ impl Plugin {
         }
     }
 
+    /// Does `work`, which runs the plugin's code, where that code may run. Dropped, it stops.
+    async fn apart<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T, Error> {
+        let Some(runtime) = &self.runtime else {
+            return Ok(work.await);
+        };
+        let mut task = Task(runtime.spawn(work));
+        (&mut task.0).await.or_else(|_| stop("the sandbox failed"))
+    }
+
     async fn drive<I: Instance>(&self, mut event: EventKind, host: &I) -> Result<Reply, Error> {
-        let limits = &self.limits;
-        let mut plugin = Running::new(&self.module, limits)?;
+        let limits = self.limits;
+        let module = self.module.clone();
+        let mut plugin = (self.apart(async move { Running::new(&module, &limits) })).await??;
         let mut redirect_uri = host.redirect_uri();
         let mut asked = 0;
         let mut last_id = 0;
@@ -356,7 +382,14 @@ impl Plugin {
         // enough of them would keep the lock's holder from ever finishing.
         let mut busy = 0;
         loop {
-            let output = plugin.step(event, redirect_uri.take(), limits).await?;
+            let redirect_uri = redirect_uri.take();
+            let step = async move {
+                let output = plugin.step(event, redirect_uri, &limits).await;
+                (plugin, output)
+            };
+            let (back, output) = self.apart(step).await?;
+            plugin = back;
+            let output = output?;
             asked += output.requests.len() + output.logs.len();
             if asked > limits.requests {
                 return stop("it asked the host for too much");
@@ -405,6 +438,15 @@ impl Plugin {
                 }
             };
         }
+    }
+}
+
+/// A task that ends when this is dropped.
+struct Task<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for Task<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -535,16 +577,28 @@ async fn answer<I: Instance>(
         match operation {
             Operation::Fetch(mut request) => {
                 request.url = allowed_url(manifest, &request.url)?;
+                // As the host sends it, or another spelling would get past a secret's `method`.
+                request.method.make_ascii_uppercase();
                 let host_header = |(name, _): &(String, String)| name.eq_ignore_ascii_case("host");
                 if request.headers.iter().any(host_header) {
                     return Err("A plugin may not set the `Host` header.".into());
                 }
-                Ok(json!(host.fetch(request).await?))
+                let added = add_secrets(manifest, &mut request, host).await?;
+                let response = host.fetch(request).await?;
+                if added.iter().any(|secret| holds(&response, secret)) {
+                    return Err("The answer has a secret in it, so it is withheld.".into());
+                }
+                Ok(json!(response))
             }
             Operation::Random => Ok(json!(random()?)),
             Operation::Secret { name } => {
-                if !manifest.secrets.iter().any(|s| s.name == name) {
+                let Some(declared) = manifest.secrets.iter().find(|s| s.name == name) else {
                     return Err(format!("The manifest declares no secret `{name}`."));
+                };
+                if declared.send.is_some() {
+                    return Err(format!(
+                        "The host adds `{name}` to requests itself. The plugin cannot read it."
+                    ));
                 }
                 (host.secret(&name).await?)
                     .map(Value::String)
@@ -580,6 +634,50 @@ async fn answer<I: Instance>(
     };
     let reply = answer.await.map_or_else(Reply::Error, Reply::Ok);
     (reply, lock)
+}
+
+/// Puts the secrets whose `send` matches into `request`, over whatever the plugin put there, and
+/// answers them.
+async fn add_secrets<H: Host>(
+    manifest: &Manifest,
+    request: &mut FetchRequest,
+    host: &H,
+) -> Result<Vec<String>, String> {
+    let mut added = Vec::new();
+    let url = url::Url::parse(&request.url).map_err(|e| format!("The URL is not valid: {e}."))?;
+    for secret in &manifest.secrets {
+        let Some(send) = &secret.send else { continue };
+        if !send.matches(&request.method, &url) {
+            continue;
+        }
+        let Some(value) = host.secret(&secret.name).await? else {
+            continue;
+        };
+        let whole = format!("{}{value}", send.prefix);
+        if let Some(header) = &send.header {
+            (request.headers).retain(|(name, _)| !name.eq_ignore_ascii_case(header));
+            request.headers.push((header.clone(), whole));
+        } else if let Some(field) = &send.json {
+            let body = request.body.as_deref().unwrap_or("{}");
+            let Ok(Value::Object(mut body)) = serde_json::from_str(body) else {
+                return Err("The body must be a JSON object, for the host to add a secret.".into());
+            };
+            body.insert(field.clone(), Value::String(whole));
+            request.body = Some(Value::Object(body).to_string());
+        }
+        added.push(value);
+    }
+    Ok(added)
+}
+
+/// Whether an answer gives `secret` away, as it is or as JSON writes it. An answer may still hold it
+/// in another form, which is why a secret goes only where the manifest says.
+fn holds(response: &FetchResponse, secret: &str) -> bool {
+    let quoted = Value::from(secret).to_string();
+    let quoted = &quoted[1..quoted.len() - 1];
+    (response.headers.iter().map(|(_, value)| value))
+        .chain([&response.body])
+        .any(|text| text.contains(secret) || text.contains(quoted))
 }
 
 /// 256 random bits, as hexadecimal digits.
@@ -789,6 +887,112 @@ mod tests {
         ] {
             assert!(ask_with(&unrestricted, fetch(url)).await.is_err(), "{url}");
         }
+    }
+
+    /// Has one secret, `s3cret"`, and answers with what it was sent, or with `answer`.
+    struct Echo {
+        sent: std::sync::Mutex<Vec<FetchRequest>>,
+        answer: Option<&'static str>,
+    }
+
+    impl Host for Echo {
+        async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, String> {
+            self.sent.lock().unwrap().push(request.clone());
+            Ok(FetchResponse {
+                status: 200,
+                headers: vec![("x-seen".into(), self.answer.unwrap_or_default().into())],
+                body: self.answer.unwrap_or("{}").into(),
+            })
+        }
+        async fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(Some("s3cret\"".into()))
+        }
+        fn log(&self, _: &str) {}
+    }
+
+    fn sends(send: Value) -> Manifest {
+        let mut manifest = json!(manifest());
+        manifest["secrets"] = json!([{"name": "KEY", "description": "A key.", "send": send}]);
+        serde_json::from_value(manifest).unwrap()
+    }
+
+    async fn send(
+        manifest: &Manifest,
+        answer: Option<&'static str>,
+        request: Value,
+    ) -> (Reply, Vec<FetchRequest>) {
+        let echo = Echo {
+            sent: Default::default(),
+            answer,
+        };
+        let operation = serde_json::from_value(request).unwrap();
+        let (reply, _) = super::answer(manifest, operation, &NoInstance(&echo)).await;
+        (reply, echo.sent.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn adds_a_secret_only_where_the_manifest_sends_it() {
+        let header = sends(
+            json!({"url": "https://api.github.com/v1/", "header": "authorization", "prefix": "Bearer "}),
+        );
+        let fetch = |method: &str, url: &str, body: Option<&str>| json!({"op": "fetch", "method": method, "url": url, "body": body, "headers": [["Authorization", "mine"], ["a", "b"]]});
+        let value = |request: &FetchRequest| {
+            let mut all =
+                (request.headers.iter()).filter(|(n, _)| n.eq_ignore_ascii_case("authorization"));
+            (all.next().unwrap().1.clone(), all.count())
+        };
+        let (_, sent) = send(
+            &header,
+            None,
+            fetch("GET", "https://api.github.com/v1/x?y=z", None),
+        )
+        .await;
+        assert_eq!(value(&sent[0]), ("Bearer s3cret\"".into(), 0));
+        for elsewhere in [
+            "https://api.github.com/v1",
+            "https://api.github.com/v2/",
+            "https://api.github.com/v1/../v2/",
+            "https://api.github.com/v1/%2e%2e/v2/",
+            "https://api.github.com/?https://api.github.com/v1/",
+        ] {
+            let (_, sent) = send(&header, None, fetch("GET", elsewhere, None)).await;
+            assert_eq!(value(&sent[0]), ("mine".into(), 0), "{elsewhere}");
+        }
+
+        let json = sends(
+            json!({"method": "POST", "url": "https://api.github.com/sign-in", "json": "password"}),
+        );
+        let url = "https://api.github.com/sign-in";
+        let twice = r#"{"user": "ada", "password": "a", "password": "b"}"#;
+        for method in ["POST", "post"] {
+            let (_, sent) = send(&json, None, fetch(method, url, Some(twice))).await;
+            let body: Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
+            assert_eq!(body, json!({"user": "ada", "password": "s3cret\""}));
+        }
+        let (_, sent) = send(&json, None, fetch("PUT", url, Some(twice))).await;
+        assert_eq!(sent[0].body.as_deref(), Some(twice));
+        for body in ["[1]", "password=x", ""] {
+            let (reply, sent) = send(&json, None, fetch("POST", url, Some(body))).await;
+            assert!(
+                matches!(reply, Reply::Error(_)) && sent.is_empty(),
+                "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secret_the_host_sends_is_never_shown_to_the_plugin() {
+        let manifest = sends(json!({"url": "https://api.github.com/x", "header": "x-key"}));
+        let (reply, _) = send(&manifest, None, json!({"op": "secret", "name": "KEY"})).await;
+        assert!(matches!(reply, Reply::Error(why) if why.contains("cannot read")));
+        let fetch = json!({"op": "fetch", "method": "GET", "url": "https://api.github.com/x"});
+        for echoed in ["you sent s3cret\"", r#"{"key": "s3cret\""}"#] {
+            let (reply, sent) = send(&manifest, Some(echoed), fetch.clone()).await;
+            assert_eq!(sent.len(), 1);
+            assert!(matches!(reply, Reply::Error(why) if why.contains("withheld")));
+        }
+        let (reply, _) = send(&manifest, Some("fine"), fetch).await;
+        assert!(matches!(reply, Reply::Ok(_)));
     }
 
     #[test]

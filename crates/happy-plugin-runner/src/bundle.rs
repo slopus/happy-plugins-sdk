@@ -86,6 +86,76 @@ pub struct Secret {
     /// Whether the plugin is of use without it.
     #[serde(default)]
     pub optional: bool,
+    /// Where the host adds it itself. The plugin then cannot read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send: Option<Sent>,
+}
+
+/// The requests the host adds a secret to, and where in them: a header, or a field of a JSON body.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sent {
+    /// Only requests with this method. Any, unless given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Requests to this URL, whatever their query, or to all below it when it ends with `/`.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// A field of the object that the body is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<String>,
+    /// What comes before the secret, such as `Bearer `.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+}
+
+impl Sent {
+    fn check(&self, network: &Network) -> Result<()> {
+        let url = url::Url::parse(&self.url)?;
+        ensure!(
+            url.as_str() == self.url
+                && url.scheme() == "https"
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "`url` must be a plain https:// URL, without a query"
+        );
+        ensure!(
+            network.allows(url.host_str().unwrap_or_default()),
+            "`url` must be where `network` allows"
+        );
+        ensure!(
+            (self.method.iter()).all(|m| m.bytes().all(|b| b.is_ascii_uppercase())),
+            "`method` must be uppercase"
+        );
+        match (&self.header, &self.json) {
+            (Some(header), None) => ensure!(
+                !header.is_empty()
+                    && (header.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !header.eq_ignore_ascii_case("host"),
+                "`header` must be a header's name"
+            ),
+            (None, Some(field)) => text("json", field, 64)?,
+            _ => anyhow::bail!("give either `header` or `json`"),
+        }
+        Ok(())
+    }
+
+    /// Whether the host adds the secret to a request of `method` to `url`.
+    pub(crate) fn matches(&self, method: &str, url: &url::Url) -> bool {
+        let mut url = url.clone();
+        url.set_query(None);
+        url.set_fragment(None);
+        // The host ends with a `/`, so a URL below this one is on the same host.
+        let there = match self.url.ends_with('/') {
+            true => url.as_str().starts_with(&self.url),
+            false => url.as_str() == self.url,
+        };
+        there && self.method.as_deref().is_none_or(|m| m == method)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,6 +221,10 @@ impl Manifest {
                 "secret `{name}` must be uppercase letters, digits and underscores"
             );
             text("a secret's description", &secret.description, 1024)?;
+            if let Some(send) = &secret.send {
+                (send.check(&self.network))
+                    .with_context(|| format!("`send` of secret `{name}`"))?;
+            }
         }
         unique("secret", self.secrets.iter().map(|s| &s.name))?;
         ensure!(!self.tools.is_empty(), "`tools` is empty");

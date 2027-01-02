@@ -201,8 +201,30 @@ its session.
 instance in `.plugin/`, managed secrets unencrypted, so add `.plugin/` to your `.gitignore`. Set
 `PLUGIN_INSTANCE` to use another instance than `default`.
 
-A plugin sees the value of its secrets, and can send them anywhere its `network` allows. Give one only
-to a plugin you trust with it.
+A plugin sees the value of its secrets, and can send them anywhere its `network` allows. Where it can,
+let the host add an operator's secret to requests itself, with `send`. Then the plugin never sees it:
+
+```json
+"secrets": [
+  {
+    "name": "API_KEY",
+    "description": "Your API key.",
+    "send": { "url": "https://api.example.com/v1/", "header": "authorization", "prefix": "Bearer " }
+  },
+  {
+    "name": "PASSWORD",
+    "description": "Your password.",
+    "send": { "method": "POST", "url": "https://api.example.com/sign-in", "json": "password" }
+  }
+]
+```
+
+- **`url`** is one URL, whatever its query, or everything below it when it ends with `/`. With a
+  **`method`**, only such requests.
+- The secret goes into that **`header`**, or into that field of the **`json`** object in the body, after
+  the **`prefix`** if there is one, over whatever the plugin put there.
+- `secret("API_KEY")` is an error, and so is an answer that has the secret in it. An answer may still
+  hide it in another form, so send it only to a service you trust with it, and only where it is needed.
 
 ## The manifest
 
@@ -239,13 +261,17 @@ let page = plugin.ui(UiEvent::Open, &instance).await?;
 let result = plugin.call("hello", json!({ "name": "Ada" }), &instance).await?;
 ```
 
+To leave out the command and its HTTP client, depend on `happy-plugin-runner` with
+`default-features = false`.
+
 You write two [traits](crates/happy-plugin-runner/src/sandbox.rs): `Host`, which fetches and has the
 operator's secrets, and `Instance`, which has one instance's storage and managed secrets. It runs on
 [Tokio](https://tokio.rs).
 
 Run as many calls at once as you have memory for. A call that waits holds no thread, only its
 sandbox's memory: about 250 KiB for the example. One that computes lets others run about every
-millisecond.
+millisecond. To keep plugins off your app's threads altogether, give them a Tokio runtime of their own
+with `Plugin::on`.
 
 The sandbox is the [wasmi](https://github.com/wasmi-labs/wasmi) interpreter. It limits each call's
 memory, CPU, time, message sizes and requests. Some things are left to your app:

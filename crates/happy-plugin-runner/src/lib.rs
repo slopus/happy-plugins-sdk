@@ -16,12 +16,14 @@
 
 mod address;
 mod bundle;
+#[cfg(feature = "dev")]
 mod dev;
 mod page;
 mod sandbox;
 
 pub use address::is_public;
-pub use bundle::{Bundle, Effect, Manifest, Network, Secret, Tool};
+pub use bundle::{Bundle, Effect, Manifest, Network, Secret, Sent, Tool};
+#[cfg(feature = "dev")]
 pub use dev::DevHost;
 pub use happy_plugin::protocol::{FetchRequest, FetchResponse, Swap};
 pub use happy_plugin::ui;

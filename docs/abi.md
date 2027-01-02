@@ -138,7 +138,8 @@ When the person is back, the host checks and removes `state`, and gives the plug
 Rust SDK keeps JSON in it. `storage_swap` sets `new` only if the key holds `old`, where `null` means
 nothing, and otherwise answers what it holds.
 
-`secret` reads the manifest's `secrets`, the same for all instances. The `managed_` and `storage_`
+`secret` reads the manifest's `secrets`, the same for all instances, but not one with `send`: the host
+adds that to matching requests itself, and a fetch whose answer has it in it is an error. The `managed_` and `storage_`
 requests are for one instance, so during `verify` each is an error. Managed secrets are the plugin's own:
 the manifest does not list them, and they never mix with those it lists. Their names are 1 to 256 bytes and their
 values text of at most 64 KiB. A lock is held until its request is canceled, even after the answer, or the
